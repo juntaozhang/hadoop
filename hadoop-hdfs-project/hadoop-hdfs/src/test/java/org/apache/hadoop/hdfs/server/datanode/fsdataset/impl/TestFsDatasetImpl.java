@@ -41,6 +41,7 @@ import org.apache.hadoop.hdfs.HdfsConfiguration;
 import org.apache.hadoop.hdfs.MiniDFSCluster;
 import org.apache.hadoop.hdfs.client.impl.BlockReaderTestUtil;
 import org.apache.hadoop.hdfs.protocol.Block;
+import org.apache.hadoop.hdfs.protocol.BlockListAsLongs;
 import org.apache.hadoop.hdfs.protocol.DatanodeInfo;
 import org.apache.hadoop.hdfs.protocol.ExtendedBlock;
 import org.apache.hadoop.hdfs.protocol.LocatedBlock;
@@ -84,6 +85,7 @@ import java.util.ArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
@@ -984,6 +986,42 @@ public class TestFsDatasetImpl {
     assertEquals(fileLength, metaLength);
     if (!blockDir.exists()) {
       assertTrue(blockDir.delete());
+    }
+  }
+
+  /**
+   * HDFS-13671: getBlockReports must return blocks sorted by block ID for
+   * each volume, because the NameNode relies on sorted reports when the DN
+   * marks them as sorted=true.
+   */
+  @Test
+  public void testBlockReportsAreSortedByBlockId() throws IOException {
+    HdfsConfiguration conf = new HdfsConfiguration();
+    MiniDFSCluster cluster = new MiniDFSCluster.Builder(conf).build();
+    try {
+      cluster.waitActive();
+      DataNode dn = cluster.getDataNodes().get(0);
+      FsDatasetSpi<?> ds = DataNodeTestUtils.getFSDataset(dn);
+      ds.addBlockPool(BLOCKPOOL, conf);
+
+      long[] blockIds = {100, 50, 200, 1, 150};
+      for (long id : blockIds) {
+        ExtendedBlock eb = new ExtendedBlock(BLOCKPOOL, id, 1, 1000 + id);
+        cluster.getFsDatasetTestUtils(0).createFinalizedReplica(eb);
+      }
+
+      Map<org.apache.hadoop.hdfs.server.protocol.DatanodeStorage,
+          BlockListAsLongs> reports = ds.getBlockReports(BLOCKPOOL);
+      for (BlockListAsLongs report : reports.values()) {
+        long previousId = Long.MIN_VALUE;
+        for (BlockListAsLongs.BlockReportReplica replica : report) {
+          assertTrue("Block report is not sorted by block ID",
+              replica.getBlockId() > previousId);
+          previousId = replica.getBlockId();
+        }
+      }
+    } finally {
+      cluster.shutdown();
     }
   }
 }

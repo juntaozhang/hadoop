@@ -1821,6 +1821,10 @@ class FsDatasetImpl implements FsDatasetSpi<FsVolumeImpl> {
         new HashMap<String, BlockListAsLongs.Builder>();
 
     List<FsVolumeImpl> curVolumes = null;
+    // LightWeightResizableGSet does not guarantee iteration order, so we
+    // collect replicas per volume and sort them by block ID before building
+    // the report. This allows the NameNode to keep using reportDiffSorted.
+    Map<String, List<ReplicaInfo>> replicasPerVolume = new HashMap<>();
     try (AutoCloseableLock lock = datasetLock.acquire()) {
       curVolumes = volumes.getVolumes();
       for (FsVolumeSpi v : curVolumes) {
@@ -1846,17 +1850,29 @@ class FsDatasetImpl implements FsDatasetSpi<FsVolumeImpl> {
         case FINALIZED:
         case RBW:
         case RWR:
-          builders.get(volStorageID).add(b);
+          replicasPerVolume.computeIfAbsent(volStorageID,
+              k -> new ArrayList<>()).add(b);
           break;
         case RUR:
           ReplicaInfo orig = b.getOriginalReplica();
-          builders.get(volStorageID).add(orig);
+          replicasPerVolume.computeIfAbsent(volStorageID,
+              k -> new ArrayList<>()).add(orig);
           break;
         case TEMPORARY:
           break;
         default:
           assert false : "Illegal ReplicaInfo state.";
         }
+      }
+    }
+
+    for (Map.Entry<String, List<ReplicaInfo>> entry
+        : replicasPerVolume.entrySet()) {
+      List<ReplicaInfo> replicas = entry.getValue();
+      Collections.sort(replicas);
+      BlockListAsLongs.Builder builder = builders.get(entry.getKey());
+      for (ReplicaInfo replica : replicas) {
+        builder.add(replica);
       }
     }
 

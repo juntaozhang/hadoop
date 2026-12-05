@@ -18,37 +18,25 @@
 package org.apache.hadoop.hdfs.server.datanode.fsdataset.impl;
 
 import java.util.Collection;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Map;
 
 import org.apache.hadoop.HadoopIllegalArgumentException;
 import org.apache.hadoop.hdfs.protocol.Block;
 import org.apache.hadoop.hdfs.server.datanode.ReplicaInfo;
-import org.apache.hadoop.hdfs.util.FoldedTreeSet;
+import org.apache.hadoop.util.LightWeightResizableGSet;
 import org.apache.hadoop.util.AutoCloseableLock;
 
 /**
- * Maintains the replica map. 
+ * Maintains the replica map.
  */
 class ReplicaMap {
   // Lock object to synchronize this instance.
   private final AutoCloseableLock lock;
-  
-  // Map of block pool Id to a set of ReplicaInfo.
-  private final Map<String, FoldedTreeSet<ReplicaInfo>> map = new HashMap<>();
 
-  // Special comparator used to compare Long to Block ID in the TreeSet.
-  private static final Comparator<Object> LONG_AND_BLOCK_COMPARATOR
-      = new Comparator<Object>() {
-
-        @Override
-        public int compare(Object o1, Object o2) {
-          long lookup = (long) o1;
-          long stored = ((Block) o2).getBlockId();
-          return lookup > stored ? 1 : lookup < stored ? -1 : 0;
-        }
-      };
+  // Map of block pool Id to another map of block Id to ReplicaInfo.
+  private final Map<String, LightWeightResizableGSet<Block, ReplicaInfo>> map =
+      new HashMap<>();
 
   ReplicaMap(AutoCloseableLock lock) {
     if (lock == null) {
@@ -57,27 +45,27 @@ class ReplicaMap {
     }
     this.lock = lock;
   }
-  
+
   String[] getBlockPoolList() {
     try (AutoCloseableLock l = lock.acquire()) {
-      return map.keySet().toArray(new String[map.keySet().size()]);   
+      return map.keySet().toArray(new String[map.keySet().size()]);
     }
   }
-  
+
   private void checkBlockPool(String bpid) {
     if (bpid == null) {
       throw new IllegalArgumentException("Block Pool Id is null");
     }
   }
-  
+
   private void checkBlock(Block b) {
     if (b == null) {
       throw new IllegalArgumentException("Block is null");
     }
   }
-  
+
   /**
-   * Get the meta information of the replica that matches both block id 
+   * Get the meta information of the replica that matches both block id
    * and generation stamp
    * @param bpid block pool id
    * @param block block with its id as the key
@@ -88,14 +76,14 @@ class ReplicaMap {
     checkBlockPool(bpid);
     checkBlock(block);
     ReplicaInfo replicaInfo = get(bpid, block.getBlockId());
-    if (replicaInfo != null && 
+    if (replicaInfo != null &&
         block.getGenerationStamp() == replicaInfo.getGenerationStamp()) {
       return replicaInfo;
     }
     return null;
   }
-  
-  
+
+
   /**
    * Get the meta information of the replica that matches the block id
    * @param bpid block pool id
@@ -105,17 +93,14 @@ class ReplicaMap {
   ReplicaInfo get(String bpid, long blockId) {
     checkBlockPool(bpid);
     try (AutoCloseableLock l = lock.acquire()) {
-      FoldedTreeSet<ReplicaInfo> set = map.get(bpid);
-      if (set == null) {
-        return null;
-      }
-      return set.get(blockId, LONG_AND_BLOCK_COMPARATOR);
+      LightWeightResizableGSet<Block, ReplicaInfo> m = map.get(bpid);
+      return m != null ? m.get(new Block(blockId)) : null;
     }
   }
 
   /**
-   * Add a replica's meta information into the map 
-   * 
+   * Add a replica's meta information into the map
+   *
    * @param bpid block pool id
    * @param replicaInfo a replica's meta information
    * @return previous meta information of the replica
@@ -125,13 +110,13 @@ class ReplicaMap {
     checkBlockPool(bpid);
     checkBlock(replicaInfo);
     try (AutoCloseableLock l = lock.acquire()) {
-      FoldedTreeSet<ReplicaInfo> set = map.get(bpid);
-      if (set == null) {
+      LightWeightResizableGSet<Block, ReplicaInfo> m = map.get(bpid);
+      if (m == null) {
         // Add an entry for block pool if it does not exist already
-        set = new FoldedTreeSet<>();
-        map.put(bpid, set);
+        m = new LightWeightResizableGSet<Block, ReplicaInfo>();
+        map.put(bpid, m);
       }
-      return set.addOrReplace(replicaInfo);
+      return m.put(replicaInfo);
     }
   }
 
@@ -141,7 +126,7 @@ class ReplicaMap {
   void addAll(ReplicaMap other) {
     map.putAll(other.map);
   }
-  
+
   /**
    * Remove the replica's meta information from the map that matches
    * the input block's id and generation stamp
@@ -154,20 +139,19 @@ class ReplicaMap {
     checkBlockPool(bpid);
     checkBlock(block);
     try (AutoCloseableLock l = lock.acquire()) {
-      FoldedTreeSet<ReplicaInfo> set = map.get(bpid);
-      if (set != null) {
-        ReplicaInfo replicaInfo =
-            set.get(block.getBlockId(), LONG_AND_BLOCK_COMPARATOR);
+      LightWeightResizableGSet<Block, ReplicaInfo> m = map.get(bpid);
+      if (m != null) {
+        ReplicaInfo replicaInfo = m.get(block);
         if (replicaInfo != null &&
             block.getGenerationStamp() == replicaInfo.getGenerationStamp()) {
-          return set.removeAndGet(replicaInfo);
+          return m.remove(block);
         }
       }
     }
-    
+
     return null;
   }
-  
+
   /**
    * Remove the replica's meta information from the map if present
    * @param bpid block pool id
@@ -177,14 +161,14 @@ class ReplicaMap {
   ReplicaInfo remove(String bpid, long blockId) {
     checkBlockPool(bpid);
     try (AutoCloseableLock l = lock.acquire()) {
-      FoldedTreeSet<ReplicaInfo> set = map.get(bpid);
-      if (set != null) {
-        return set.removeAndGet(blockId, LONG_AND_BLOCK_COMPARATOR);
+      LightWeightResizableGSet<Block, ReplicaInfo> m = map.get(bpid);
+      if (m != null) {
+        return m.remove(new Block(blockId));
       }
     }
     return null;
   }
- 
+
   /**
    * Get the size of the map for given block pool
    * @param bpid block pool id
@@ -192,44 +176,45 @@ class ReplicaMap {
    */
   int size(String bpid) {
     try (AutoCloseableLock l = lock.acquire()) {
-      FoldedTreeSet<ReplicaInfo> set = map.get(bpid);
-      return set != null ? set.size() : 0;
+      LightWeightResizableGSet<Block, ReplicaInfo> m = map.get(bpid);
+      return m != null ? m.size() : 0;
     }
   }
-  
+
   /**
    * Get a collection of the replicas for given block pool
    * This method is <b>not synchronized</b>. It needs to be synchronized
    * externally using the lock, both for getting the replicas
    * values from the map and iterating over it. Mutex can be accessed using
    * {@link #getLock()} method.
-   * 
+   *
    * @param bpid block pool id
    * @return a collection of the replicas belonging to the block pool
    */
   Collection<ReplicaInfo> replicas(String bpid) {
-    return map.get(bpid);
+    LightWeightResizableGSet<Block, ReplicaInfo> m = map.get(bpid);
+    return m != null ? m.values() : null;
   }
 
   void initBlockPool(String bpid) {
     checkBlockPool(bpid);
     try (AutoCloseableLock l = lock.acquire()) {
-      FoldedTreeSet<ReplicaInfo> set = map.get(bpid);
-      if (set == null) {
+      LightWeightResizableGSet<Block, ReplicaInfo> m = map.get(bpid);
+      if (m == null) {
         // Add an entry for block pool if it does not exist already
-        set = new FoldedTreeSet<>();
-        map.put(bpid, set);
+        m = new LightWeightResizableGSet<Block, ReplicaInfo>();
+        map.put(bpid, m);
       }
     }
   }
-  
+
   void cleanUpBlockPool(String bpid) {
     checkBlockPool(bpid);
     try (AutoCloseableLock l = lock.acquire()) {
       map.remove(bpid);
     }
   }
-  
+
   /**
    * Get the lock object used for synchronizing ReplicasMap
    * @return lock object

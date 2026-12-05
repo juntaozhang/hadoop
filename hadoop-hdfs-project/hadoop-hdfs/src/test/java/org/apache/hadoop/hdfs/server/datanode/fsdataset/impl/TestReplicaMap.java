@@ -17,12 +17,16 @@
  */
 package org.apache.hadoop.hdfs.server.datanode.fsdataset.impl;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 import org.apache.hadoop.hdfs.protocol.Block;
 import org.apache.hadoop.hdfs.server.datanode.FinalizedReplica;
+import org.apache.hadoop.hdfs.server.datanode.ReplicaInfo;
 import org.apache.hadoop.util.AutoCloseableLock;
 import org.junit.Before;
 import org.junit.Test;
@@ -107,5 +111,53 @@ public class TestReplicaMap {
     // Test 6: remove success
     map.add(bpid, new FinalizedReplica(block, null, null));
     assertNotNull(map.remove(bpid, block.getBlockId()));
+  }
+
+  @Test
+  public void testAddOrReplaceReturnsPreviousValue() {
+    FinalizedReplica first = new FinalizedReplica(block, null, null);
+    FinalizedReplica second = new FinalizedReplica(block, null, null);
+
+    ReplicaInfo previous = map.add(bpid, first);
+    assertNotNull(previous);
+
+    ReplicaInfo replaced = map.add(bpid, second);
+    assertSame(first, replaced);
+    assertSame(second, map.get(bpid, block.getBlockId()));
+    assertEquals(1, map.size(bpid));
+  }
+
+  @Test
+  public void testSizeAndReplicas() {
+    assertEquals(1, map.size(bpid));
+    assertEquals(0, map.size("unknown-bpid"));
+
+    assertTrue(map.replicas(bpid).size() == 1);
+    assertNull(map.replicas("unknown-bpid"));
+  }
+
+  @Test
+  public void testRemoveNonExistentBlockReturnsNull() {
+    assertNull(map.remove(bpid, 9999));
+    assertNull(map.remove("unknown-bpid", block.getBlockId()));
+  }
+
+  @Test
+  public void testLargeMapAddGetRemove() {
+    int count = 10000;
+    for (long i = 100000; i < 100000 + count; i++) {
+      Block b = new Block(i, 1, 1000 + i);
+      map.add(bpid, new FinalizedReplica(b, null, null));
+    }
+    assertEquals(count + 1, map.size(bpid));
+
+    for (long i = 100000; i < 100000 + count; i++) {
+      assertNotNull(map.get(bpid, i));
+    }
+
+    for (long i = 100000; i < 100000 + count; i += 2) {
+      assertNotNull(map.remove(bpid, i));
+    }
+    assertEquals(count / 2 + 1, map.size(bpid));
   }
 }

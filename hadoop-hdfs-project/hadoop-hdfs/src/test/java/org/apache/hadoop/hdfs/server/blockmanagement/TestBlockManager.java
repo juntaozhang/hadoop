@@ -89,6 +89,7 @@ import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.PrintWriter;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -940,6 +941,86 @@ public class TestBlockManager {
       builder.add(new FinalizedReplica(block, null, null));
     }
     return builder.build();
+  }
+
+  /**
+   * HDFS-13671: if a DN sends an unsorted block report but marks it as sorted,
+   * reportDiffSorted will incorrectly move blocks to toRemove/toAdd, causing
+   * unnecessary remove/add churn and transient under-replication.
+   */
+  @Test
+  public void testUnsortedReportMarkedAsSorted() throws Exception {
+    doReturn(true).when(fsn).isRunning();
+
+    DatanodeDescriptor node = nodes.get(0);
+    DatanodeStorageInfo ds = node.getStorageInfos()[0];
+    node.setAlive(true);
+    DatanodeRegistration nodeReg =
+        new DatanodeRegistration(node, null, null, "");
+    bm.getDatanodeManager().registerDatanode(nodeReg);
+    bm.getDatanodeManager().addDatanode(node);
+
+    ArrayList<BlockInfo> blocks = new ArrayList<>();
+    for (int id = 1; id <= 3; id++) {
+      blocks.add(addBlockToBM(id));
+    }
+
+    // Establish NN state with a sorted report.
+    bm.processReport(node, new DatanodeStorage(ds.getStorageID()),
+        generateReport(blocks),
+        new BlockReportContext(1, 0, System.nanoTime(), 0, true));
+    assertEquals(1, ds.getBlockReportCount());
+
+    // Build an unsorted report [3, 1, 2].
+    ArrayList<BlockInfo> unsorted = new ArrayList<>();
+    unsorted.add(blocks.get(2));
+    unsorted.add(blocks.get(0));
+    unsorted.add(blocks.get(1));
+    BlockListAsLongs unsortedReport = generateReport(unsorted);
+
+    Method method = BlockManager.class.getDeclaredMethod("reportDiffSorted",
+        DatanodeStorageInfo.class, Iterable.class, java.util.Collection.class,
+        java.util.Collection.class, java.util.Collection.class,
+        java.util.Collection.class, java.util.Collection.class);
+    method.setAccessible(true);
+
+    java.util.Collection<Object> toAdd = new LinkedList<>();
+    java.util.Collection<BlockInfo> toRemove = new java.util.TreeSet<>();
+    java.util.Collection<Block> toInvalidate = new LinkedList<>();
+    java.util.Collection<Object> toCorrupt = new LinkedList<>();
+    java.util.Collection<Object> toUC = new LinkedList<>();
+
+    method.invoke(bm, ds, unsortedReport, toAdd, toRemove, toInvalidate,
+        toCorrupt, toUC);
+
+    // With an unsorted report wrongly marked as sorted, blocks 1 and 2 are
+    // incorrectly scheduled for removal.
+    assertEquals(2, toRemove.size());
+    assertEquals(0, toAdd.size());
+
+    // processReport will actually remove them from the storage.
+    bm.processReport(node, new DatanodeStorage(ds.getStorageID()),
+        unsortedReport,
+        new BlockReportContext(1, 0, System.nanoTime(), 0, true));
+
+    assertTrue(bm.getStoredBlock(blocks.get(0)).findStorageInfo(ds) == -1);
+    assertTrue(bm.getStoredBlock(blocks.get(1)).findStorageInfo(ds) == -1);
+    assertTrue(bm.getStoredBlock(blocks.get(2)).findStorageInfo(ds) >= 0);
+
+    // Re-add for next verification.
+    bm.processReport(node, new DatanodeStorage(ds.getStorageID()),
+        generateReport(blocks),
+        new BlockReportContext(1, 0, System.nanoTime(), 0, true));
+
+    // The same unsorted report with sorted=false must not remove anything,
+    // because processReport sorts it before calling reportDiffSorted.
+    bm.processReport(node, new DatanodeStorage(ds.getStorageID()),
+        unsortedReport,
+        new BlockReportContext(1, 0, System.nanoTime(), 0, false));
+
+    for (BlockInfo block : blocks) {
+      assertTrue(bm.getStoredBlock(block).findStorageInfo(ds) >= 0);
+    }
   }
 
   @Test
