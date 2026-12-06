@@ -20,6 +20,8 @@ package org.apache.hadoop.hdfs.server.datanode.fsdataset.impl;
 import static org.apache.hadoop.hdfs.DFSConfigKeys.DFS_DATANODE_SCAN_PERIOD_HOURS_KEY;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.Mockito.mock;
@@ -66,6 +68,7 @@ import org.apache.hadoop.hdfs.server.datanode.DNConf;
 import org.apache.hadoop.hdfs.server.datanode.DataNode;
 import org.apache.hadoop.hdfs.server.datanode.DataStorage;
 import org.apache.hadoop.hdfs.server.datanode.DirectoryScanner;
+import org.apache.hadoop.hdfs.server.datanode.FinalizedReplica;
 import org.apache.hadoop.hdfs.server.datanode.FinalizedProvidedReplica;
 import org.apache.hadoop.hdfs.server.datanode.ProvidedReplica;
 import org.apache.hadoop.hdfs.server.datanode.ReplicaInfo;
@@ -417,6 +420,50 @@ public class TestProvidedImpl {
       TestProvidedReplicaImpl.verifyReplicaContents(new File(filepath), ins, 0,
           BLK_LEN);
     }
+  }
+
+  /**
+   * A ReplicaInfo must only be inserted into a single LightWeightGSet: the
+   * GSet keeps its bucket chain in the element's next pointer. The provided
+   * volume used to add every replica to both the main volumeMap and a
+   * per-block-pool ReplicaMap, which silently corrupted the main map whenever
+   * several block ids landed in the same bucket. 1, 17, 33 and 49 all hash to
+   * bucket 1 with the default 16-entry GSet, so they reproduce the corruption.
+   */
+  @Test
+  public void testProvidedVolumeMapWithCollidingBlockIds() throws IOException {
+    final String bpid = BLOCK_POOL_IDS[CHOSEN_BP_ID];
+    final long[] blockIds = {1L, 17L, 33L};
+    // A replica already present in the shared volumeMap (e.g. from another
+    // volume) but not in this slice's block-pool map. It hashes to the same
+    // bucket as the provided replicas above.
+    final long preExistingBlockId = 49L;
+    ReplicaMap volumeMap = new ReplicaMap(new AutoCloseableLock());
+    volumeMap.add(bpid, new FinalizedReplica(
+        new Block(preExistingBlockId, BLK_LEN, 0), null, null));
+
+    List<FileRegion> regions = new ArrayList<>();
+    for (long blockId : blockIds) {
+      regions.add(new FileRegion(blockId,
+          new Path(providedBasePath, "block" + blockId), 0, BLK_LEN));
+    }
+
+    ProvidedVolumeImpl vol = (ProvidedVolumeImpl) providedVolumes.get(0);
+    vol.setFileRegionProvider(bpid,
+        new TestFileRegionBlockAliasMap(regions.iterator(), 0, regions.size()));
+    long numBlocksBefore = vol.getNumBlocks();
+
+    vol.getVolumeMap(bpid, volumeMap, null);
+
+    assertEquals(blockIds.length + 1, volumeMap.size(bpid));
+    for (long blockId : blockIds) {
+      assertNotNull("block " + blockId + " should still be reachable in volumeMap",
+          volumeMap.get(bpid, blockId));
+    }
+    assertNotNull("pre-existing block should not be detached from the bucket chain",
+        volumeMap.get(bpid, preExistingBlockId));
+    assertEquals(numBlocksBefore + blockIds.length, vol.getNumBlocks());
+    assertFalse(vol.isBPDirEmpty(bpid));
   }
 
   @Test
