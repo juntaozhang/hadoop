@@ -119,6 +119,7 @@ public class DataNodeMetrics {
   @Metric MutableRate cacheReports;
   @Metric private MutableRate finalizeBlockOp;
   @Metric private MutableRate checkAndUpdateOp;
+  @Metric private MutableRate blockReportsCreateCostMills;
   @Metric MutableRate packetAckRoundTripTimeNanos;
   final MutableQuantiles[] packetAckRoundTripTimeNanosQuantiles;
   
@@ -257,6 +258,10 @@ public class DataNodeMetrics {
 
   public void addCheckAndUpdateOp(long latency) {
     checkAndUpdateOp.add(latency);
+  }
+
+  public void addBlockReportCreateCost(long latency) {
+    blockReportsCreateCostMills.add(latency);
   }
 
   public void addCacheReport(long latency) {

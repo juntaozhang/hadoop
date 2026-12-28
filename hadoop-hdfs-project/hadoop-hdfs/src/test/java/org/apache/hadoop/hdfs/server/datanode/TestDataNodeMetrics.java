@@ -441,6 +441,8 @@ public class TestDataNodeMetrics {
 
       rb = getMetrics(datanode.getMetrics().name());
       assertCounter("FinalizeBlockOpNumOps", 1L, rb);
+      assertTrue("BlockReportsCreateCostMills should have recorded block reports",
+          getLongCounter("BlockReportsCreateCostMillsNumOps", rb) > 0);
     } finally {
       if (cluster != null) {
         cluster.shutdown();
