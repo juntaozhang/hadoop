@@ -17,9 +17,18 @@
  */
 package org.apache.hadoop.hdfs.server.datanode;
 
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 import static org.mockito.Matchers.any;
 import static org.mockito.Matchers.anyString;
 import static org.mockito.Mockito.timeout;
+
+import java.net.SocketTimeoutException;
+import java.util.Map;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hdfs.DFSConfigKeys;
@@ -29,12 +38,16 @@ import org.apache.hadoop.hdfs.client.BlockReportOptions;
 import org.apache.hadoop.hdfs.protocol.Block;
 import org.apache.hadoop.hdfs.protocolPB.DatanodeProtocolClientSideTranslatorPB;
 import org.apache.hadoop.hdfs.server.datanode.fsdataset.FsDatasetSpi;
+import org.apache.hadoop.hdfs.server.datanode.metrics.DataNodeMetrics;
+import org.apache.hadoop.hdfs.server.protocol.DatanodeProtocol;
 import org.apache.hadoop.hdfs.server.protocol.DatanodeRegistration;
 import org.apache.hadoop.hdfs.server.protocol.DatanodeStorage;
 import org.apache.hadoop.hdfs.server.protocol.ReceivedDeletedBlockInfo;
 import org.apache.hadoop.hdfs.server.protocol.StorageReceivedDeletedBlocks;
 import org.apache.hadoop.hdfs.server.protocol.ReceivedDeletedBlockInfo.BlockStatus;
 import org.apache.hadoop.metrics2.MetricsRecordBuilder;
+import org.apache.hadoop.metrics2.MetricsSystem;
+import org.apache.hadoop.metrics2.lib.DefaultMetricsSystem;
 import org.apache.hadoop.test.MetricsAsserts;
 import org.junit.Test;
 import org.mockito.Mockito;
@@ -143,4 +156,172 @@ public class TestBlockCountersInPendingIBR {
     MetricsAsserts.assertGauge("BlocksDeletedInPendingIBR",
         blocksDeletedInPendingIBR, m);
   }
+
+  private DataNodeMetrics registeredMetrics(MetricsSystem ms, String name) {
+    return ms.register(name, null, new DataNodeMetrics(name, "s", new int[0], null));
+  }
+
+  @Test(timeout = 60000)
+  public void testIbrSendAttemptSuccessAndClear() throws Exception {
+    MetricsSystem ms = DefaultMetricsSystem.instance();
+    String regName = "TestIbrTotal-" + System.nanoTime();
+    DataNodeMetrics metrics = registeredMetrics(ms, regName);
+    try {
+      IncrementalBlockReportManager mgr =
+          new IncrementalBlockReportManager(60000L, metrics);
+      DatanodeStorage st1 = Mockito.mock(DatanodeStorage.class);
+      DatanodeStorage st2 = Mockito.mock(DatanodeStorage.class);
+      mgr.addRDBI(new ReceivedDeletedBlockInfo(
+          new Block(101L, 512L, 1000L), BlockStatus.RECEIVED_BLOCK, null), st1);
+      mgr.addRDBI(new ReceivedDeletedBlockInfo(
+          new Block(102L, 512L, 1000L), BlockStatus.RECEIVED_BLOCK, null), st2);
+
+      mgr.sendIBRs(Mockito.mock(DatanodeProtocol.class),
+          Mockito.mock(DatanodeRegistration.class), "bp1");
+      MetricsRecordBuilder rb = MetricsAsserts.getMetrics(ms.getSource(regName));
+      MetricsAsserts.assertCounter("IbrSendAttemptCount", 1L, rb);
+      MetricsAsserts.assertCounter("IbrSendFailureCount", 0L, rb);
+      MetricsAsserts.assertCounter("IncrementalBlockReportsNumOps", 1L, rb);
+
+      mgr.addRDBI(new ReceivedDeletedBlockInfo(
+          new Block(201L, 512L, 1000L), BlockStatus.RECEIVING_BLOCK, null), st1);
+      mgr.clearIBRs();
+      assertEquals(0, mgr.getPendingIBRSize());
+    } finally {
+      ms.unregisterSource(regName);
+    }
+  }
+
+  @Test(timeout = 60000)
+  public void testIbrFailureAttemptMetrics() throws Exception {
+    MetricsSystem ms = DefaultMetricsSystem.instance();
+    String regName = "TestIbrFail-" + System.nanoTime();
+    DataNodeMetrics metrics = registeredMetrics(ms, regName);
+    try {
+      IncrementalBlockReportManager mgr =
+          new IncrementalBlockReportManager(60000L, metrics);
+      DatanodeStorage st = Mockito.mock(DatanodeStorage.class);
+      mgr.addRDBI(new ReceivedDeletedBlockInfo(
+          new Block(401L, 512L, 1000L), BlockStatus.RECEIVED_BLOCK, null), st);
+      mgr.addRDBI(new ReceivedDeletedBlockInfo(
+          new Block(402L, 512L, 1000L), BlockStatus.RECEIVED_BLOCK, null), st);
+
+      DatanodeProtocol nn = Mockito.mock(DatanodeProtocol.class);
+      DatanodeRegistration reg = Mockito.mock(DatanodeRegistration.class);
+      Mockito.doThrow(new SocketTimeoutException("injected timeout")).doNothing()
+          .when(nn).blockReceivedAndDeleted(
+              any(DatanodeRegistration.class), anyString(),
+              any(StorageReceivedDeletedBlocks[].class));
+
+      try {
+        mgr.sendIBRs(nn, reg, "bp1");
+        fail("RPC IOException must propagate unchanged");
+      } catch (SocketTimeoutException expected) {
+        assertEquals("injected timeout", expected.getMessage());
+      }
+
+      MetricsRecordBuilder rb = MetricsAsserts.getMetrics(ms.getSource(regName));
+      MetricsAsserts.assertCounter("IbrSendFailureCount", 1L, rb);
+      MetricsAsserts.assertCounter("IbrSendAttemptCount", 1L, rb);
+      MetricsAsserts.assertCounter("IncrementalBlockReportsNumOps", 0L, rb);
+      assertEquals(1, mgr.getPendingIBRSize());
+
+      Mockito.doNothing().when(nn).blockReceivedAndDeleted(
+          any(DatanodeRegistration.class), anyString(),
+          any(StorageReceivedDeletedBlocks[].class));
+      mgr.sendIBRs(nn, reg, "bp1");
+
+      rb = MetricsAsserts.getMetrics(ms.getSource(regName));
+      MetricsAsserts.assertCounter("IbrSendFailureCount", 1L, rb);
+      MetricsAsserts.assertCounter("IbrSendAttemptCount", 2L, rb);
+      MetricsAsserts.assertCounter("IncrementalBlockReportsNumOps", 1L, rb);
+    } finally {
+      ms.unregisterSource(regName);
+    }
+  }
+
+  @Test(timeout = 60000)
+  public void testDualActorInterleavedIbrMetrics() throws Exception {
+    MetricsSystem ms = DefaultMetricsSystem.instance();
+    String regName = "TestDualActorIBR-" + System.nanoTime();
+    final DataNodeMetrics metrics = registeredMetrics(ms, regName);
+    try {
+      final IncrementalBlockReportManager activeMgr =
+          new IncrementalBlockReportManager(60000L, metrics);
+      final IncrementalBlockReportManager standbyMgr =
+          new IncrementalBlockReportManager(60000L, metrics);
+      final DatanodeStorage st = Mockito.mock(DatanodeStorage.class);
+      final DatanodeProtocol activeNN = Mockito.mock(DatanodeProtocol.class);
+      final DatanodeProtocol standbyNN = Mockito.mock(DatanodeProtocol.class);
+      final DatanodeRegistration reg = Mockito.mock(DatanodeRegistration.class);
+      final CyclicBarrier roundDone = new CyclicBarrier(3);
+      final CyclicBarrier roundAck = new CyclicBarrier(3);
+      final AtomicReference<Throwable> failure = new AtomicReference<>();
+
+      Thread active = new Thread(new Runnable() {
+        @Override
+        public void run() {
+          try {
+            for (int round = 0; round < 20; round++) {
+              for (int k = 0; k < 4; k++) {
+                activeMgr.addRDBI(new ReceivedDeletedBlockInfo(
+                    new Block(100000L + round * 100L + k, 512L, 1000L),
+                    BlockStatus.RECEIVED_BLOCK, null), st);
+              }
+              activeMgr.sendIBRs(activeNN, reg, "bp1");
+              roundDone.await(10, TimeUnit.SECONDS);
+              roundAck.await(10, TimeUnit.SECONDS);
+            }
+          } catch (Throwable t) {
+            failure.compareAndSet(null, t);
+          }
+        }
+      }, "active-ibr-test-thread");
+      Thread standby = new Thread(new Runnable() {
+        @Override
+        public void run() {
+          try {
+            for (int round = 0; round < 20; round++) {
+              for (int k = 0; k < 4; k++) {
+                standbyMgr.addRDBI(new ReceivedDeletedBlockInfo(
+                    new Block(500000L + round * 100L + k, 512L, 1000L),
+                    BlockStatus.RECEIVED_BLOCK, null), st);
+              }
+              standbyMgr.sendIBRs(standbyNN, reg, "bp1");
+              roundDone.await(10, TimeUnit.SECONDS);
+              roundAck.await(10, TimeUnit.SECONDS);
+            }
+          } catch (Throwable t) {
+            failure.compareAndSet(null, t);
+          }
+        }
+      }, "standby-ibr-test-thread");
+
+      active.start();
+      standby.start();
+      for (int round = 0; round < 20; round++) {
+        roundDone.await(10, TimeUnit.SECONDS);
+        MetricsRecordBuilder rb = MetricsAsserts.getMetrics(ms.getSource(regName));
+        MetricsAsserts.assertCounter("IbrSendAttemptCount", 2L * (round + 1), rb);
+        roundAck.await(10, TimeUnit.SECONDS);
+      }
+      active.join(10000);
+      standby.join(10000);
+      assertTrue(!active.isAlive() && !standby.isAlive());
+      if (failure.get() != null) {
+        throw new AssertionError("Worker failed", failure.get());
+      }
+      Mockito.verify(activeNN, Mockito.times(20)).blockReceivedAndDeleted(
+          any(DatanodeRegistration.class), anyString(),
+          any(StorageReceivedDeletedBlocks[].class));
+      Mockito.verify(standbyNN, Mockito.times(20)).blockReceivedAndDeleted(
+          any(DatanodeRegistration.class), anyString(),
+          any(StorageReceivedDeletedBlocks[].class));
+      MetricsRecordBuilder rb = MetricsAsserts.getMetrics(ms.getSource(regName));
+      MetricsAsserts.assertCounter("IbrSendFailureCount", 0L, rb);
+    } finally {
+      ms.unregisterSource(regName);
+    }
+  }
+
 }

@@ -64,8 +64,11 @@ import org.apache.hadoop.hdfs.server.datanode.fsdataset.FsDatasetSpi.FsVolumeRef
 import org.apache.hadoop.hdfs.server.datanode.fsdataset.FsVolumeSpi;
 import org.apache.hadoop.hdfs.server.protocol.NamespaceInfo;
 import org.apache.hadoop.io.MultipleIOException;
+import org.apache.hadoop.metrics2.MetricsRecordBuilder;
 import org.apache.hadoop.test.GenericTestUtils;
 import org.apache.hadoop.test.LambdaTestUtils;
+import org.apache.hadoop.test.MetricsAsserts;
+import org.apache.hadoop.util.AutoCloseableLock;
 import org.apache.hadoop.util.FakeTimer;
 import org.apache.hadoop.util.StringUtils;
 import org.junit.Assert;
@@ -984,6 +987,194 @@ public class TestFsDatasetImpl {
     assertEquals(fileLength, metaLength);
     if (!blockDir.exists()) {
       assertTrue(blockDir.delete());
+    }
+  }
+
+  @Test(timeout = 120000)
+  public void testAdditionalEntryPointLockMetrics() throws Exception {
+    Configuration conf = new HdfsConfiguration();
+    MiniDFSCluster cluster =
+        new MiniDFSCluster.Builder(conf).numDataNodes(1).build();
+    try {
+      cluster.waitActive();
+      DistributedFileSystem fs = cluster.getFileSystem();
+      DataNode dn = cluster.getDataNodes().get(0);
+      FsDatasetImpl ds = (FsDatasetImpl) dn.getFSDataset();
+      String bpid = cluster.getNamesystem().getBlockPoolId();
+      String metricName = dn.getMetrics().name();
+
+      Path filePath = new Path("/obsExtraLockTest.dat");
+      DFSTestUtil.createFile(fs, filePath, 1024, (short) 1, 1L);
+      ExtendedBlock eb =
+          fs.getClient().getLocatedBlocks(filePath.toString(), 0).get(0).getBlock();
+      ExtendedBlock missing = new ExtendedBlock(bpid,
+          new org.apache.hadoop.hdfs.protocol.Block(987654321L, 1024L, 1001L));
+
+      MetricsRecordBuilder rb0 = MetricsAsserts.getMetrics(metricName);
+      long cw0 = MetricsAsserts.getLongCounter("CreateRbwLockWaitMs", rb0);
+      long ch0 = MetricsAsserts.getLongCounter("CreateRbwLockHoldMs", rb0);
+      long aw0 = MetricsAsserts.getLongCounter("AppendLockWaitMs", rb0);
+      long ah0 = MetricsAsserts.getLongCounter("AppendLockHoldMs", rb0);
+      long uw0 = MetricsAsserts.getLongCounter("UpdateReplicaLockWaitMs", rb0);
+      long uh0 = MetricsAsserts.getLongCounter("UpdateReplicaLockHoldMs", rb0);
+
+      try {
+        ds.createRbw(StorageType.DISK, null, eb, false);
+        fail("Expected createRbw on existing block to fail");
+      } catch (java.io.IOException expected) {
+      }
+      assertDatasetLockReleased(ds);
+
+      try {
+        ds.append(missing, 1002L, 1024L);
+        fail("Expected append on missing block to fail");
+      } catch (java.io.IOException expected) {
+      }
+      assertDatasetLockReleased(ds);
+
+      try {
+        ds.updateReplicaUnderRecovery(missing, 1002L, -1L, 1024L);
+        fail("Expected updateReplicaUnderRecovery on missing block to fail");
+      } catch (java.io.IOException expected) {
+      }
+      assertDatasetLockReleased(ds);
+
+
+      MetricsRecordBuilder rb1 = MetricsAsserts.getMetrics(metricName);
+      assertTrue(MetricsAsserts.getLongCounter("CreateRbwLockWaitMs", rb1) >= cw0);
+      assertTrue(MetricsAsserts.getLongCounter("CreateRbwLockHoldMs", rb1) >= ch0);
+      assertTrue(MetricsAsserts.getLongCounter("AppendLockWaitMs", rb1) >= aw0);
+      assertTrue(MetricsAsserts.getLongCounter("AppendLockHoldMs", rb1) >= ah0);
+      assertTrue(MetricsAsserts.getLongCounter("UpdateReplicaLockWaitMs", rb1) >= uw0);
+      assertTrue(MetricsAsserts.getLongCounter("UpdateReplicaLockHoldMs", rb1) >= uh0);
+      assertTrue(MetricsAsserts.getLongCounter("CreateRbwLockHoldMs", rb1) >= 0L);
+    } finally {
+      cluster.shutdown();
+    }
+  }
+
+  private void assertDatasetLockReleased(FsDatasetSpi<?> ds) throws Exception {
+    final CountDownLatch acquired = new CountDownLatch(1);
+    Thread t = new Thread(new Runnable() {
+      @Override
+      public void run() {
+        try (AutoCloseableLock lock = ds.acquireDatasetLock()) {
+          acquired.countDown();
+        }
+      }
+    });
+    t.start();
+    assertTrue("datasetLock was not released within 5s",
+        acquired.await(5, TimeUnit.SECONDS));
+    t.join(5000);
+    assertFalse(t.isAlive());
+  }
+
+  @Test(timeout = 120000)
+  public void testFinalizeAndCheckAndUpdateMetrics()
+      throws Exception {
+    Configuration conf = new HdfsConfiguration();
+    MiniDFSCluster cluster =
+        new MiniDFSCluster.Builder(conf).numDataNodes(1).build();
+    try {
+      cluster.waitActive();
+      DistributedFileSystem fs = cluster.getFileSystem();
+      DataNode dn = cluster.getDataNodes().get(0);
+      FsDatasetImpl ds = (FsDatasetImpl) dn.getFSDataset();
+      String bpid = cluster.getNamesystem().getBlockPoolId();
+
+      Path filePath = new Path("/obsFinalizeTest.dat");
+      DFSTestUtil.createFile(fs, filePath, 1024, (short) 1, 1L);
+      ExtendedBlock eb =
+          fs.getClient().getLocatedBlocks(filePath.toString(), 0).get(0).getBlock();
+
+      MetricsRecordBuilder rb =
+          MetricsAsserts.getMetrics(dn.getMetrics().name());
+      long op0 = MetricsAsserts.getLongCounter("FinalizeBlockOpNumOps", rb);
+      long wait0 =
+          MetricsAsserts.getLongCounter("FinalizeBlockLockWaitMs", rb);
+      long hold0 =
+          MetricsAsserts.getLongCounter("FinalizeBlockLockHoldMs", rb);
+
+      final int threads = 16;
+      final int loopsPerThread = 200;
+      final CountDownLatch startLatch = new CountDownLatch(1);
+      final CountDownLatch doneLatch = new CountDownLatch(threads);
+      final boolean[] failed = new boolean[threads];
+      final FsDatasetImpl finalDs = ds;
+      final ExtendedBlock finalEb = eb;
+      for (int i = 0; i < threads; i++) {
+        final int idx = i;
+        new Thread(new Runnable() {
+          @Override
+          public void run() {
+            try {
+              startLatch.await();
+              for (int k = 0; k < loopsPerThread; k++) {
+                finalDs.finalizeBlock(finalEb, false);
+              }
+            } catch (Throwable t) {
+              failed[idx] = true;
+            } finally {
+              doneLatch.countDown();
+            }
+          }
+        }, "finalize-worker-" + i).start();
+      }
+      startLatch.countDown();
+      ds.finalizeBlock(eb, false);
+      ds.finalizeBlock(eb, false);
+      assertTrue(doneLatch.await(30, TimeUnit.SECONDS));
+      for (boolean f : failed) {
+        assertFalse("Concurrent finalizeBlock failed", f);
+      }
+
+      long expectedCalls = threads * loopsPerThread + 2;
+      rb = MetricsAsserts.getMetrics(dn.getMetrics().name());
+      assertEquals(op0 + expectedCalls,
+          MetricsAsserts.getLongCounter("FinalizeBlockOpNumOps", rb));
+      assertTrue(MetricsAsserts.getLongCounter("FinalizeBlockLockWaitMs", rb) >= wait0);
+      assertTrue(MetricsAsserts.getLongCounter("FinalizeBlockLockHoldMs", rb) >= hold0);
+
+      long fsync0 =
+          MetricsAsserts.getLongCounter("FinalizeBlockFsyncDirCount", rb);
+      ds.finalizeBlock(eb, false);
+      rb = MetricsAsserts.getMetrics(dn.getMetrics().name());
+      assertEquals("fsyncDir=false must not add fsync metric", fsync0,
+          MetricsAsserts.getLongCounter("FinalizeBlockFsyncDirCount", rb));
+      Path fsyncPath = new Path("/fsyncBranchTest.dat");
+      FSDataOutputStream fsyncOut = fs.create(fsyncPath);
+      fsyncOut.write(new byte[1024]);
+      fsyncOut.hflush();
+      ExtendedBlock rbwBlock = fs.getClient().getLocatedBlocks(
+          fsyncPath.toString(), 0, 1024).get(0).getBlock();
+      ds.finalizeBlock(rbwBlock, true);
+      fsyncOut.close();
+      rb = MetricsAsserts.getMetrics(dn.getMetrics().name());
+      assertEquals("fsyncDir=true on finalize must add fsync metric once", fsync0 + 1,
+          MetricsAsserts.getLongCounter("FinalizeBlockFsyncDirCount", rb));
+      assertTrue((double) MetricsAsserts.getLongCounter("FinalizeBlockFsyncDirMs", rb)
+          / MetricsAsserts.getLongCounter("FinalizeBlockFsyncDirCount", rb) >= 0);
+      assertDatasetLockReleased(ds);
+
+      ReplicaInfo rep = FsDatasetTestUtil.getReplicas(ds, bpid).iterator().next();
+      assertTrue(rep.blockDataExists());
+      FsVolumeSpi.ScanInfo staleScan =
+          new FsVolumeSpi.ScanInfo(rep.getBlockId(), null, null, rep.getVolume());
+      long cu0 = MetricsAsserts.getLongCounter("CheckAndUpdateOpNumOps", rb);
+      long cuHold0 =
+          MetricsAsserts.getLongCounter("CheckAndUpdateLockHoldMs", rb);
+
+      ds.checkAndUpdate(bpid, staleScan);
+      rb = MetricsAsserts.getMetrics(dn.getMetrics().name());
+      assertEquals(cu0 + 1,
+          MetricsAsserts.getLongCounter("CheckAndUpdateOpNumOps", rb));
+      assertTrue(MetricsAsserts.getLongCounter("CheckAndUpdateLockHoldMs", rb) >= cuHold0);
+      assertNotNull(FsDatasetTestUtil.fetchReplicaInfo(ds, bpid, rep.getBlockId()));
+      assertDatasetLockReleased(ds);
+
+    } finally {
+      cluster.shutdown();
     }
   }
 }

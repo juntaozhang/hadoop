@@ -48,6 +48,7 @@ import org.apache.hadoop.hdfs.protocolPB.DatanodeProtocolClientSideTranslatorPB;
 import org.apache.hadoop.hdfs.server.datanode.fsdataset.FsDatasetSpi;
 import org.apache.hadoop.hdfs.server.datanode.metrics.DataNodeMetrics;
 import org.apache.hadoop.hdfs.server.protocol.BlockCommand;
+import org.apache.hadoop.hdfs.server.protocol.BlockIdCommand;
 import org.apache.hadoop.hdfs.server.protocol.BlockReportContext;
 import org.apache.hadoop.hdfs.server.protocol.DatanodeCommand;
 import org.apache.hadoop.hdfs.server.protocol.DatanodeProtocol;
@@ -66,7 +67,11 @@ import org.apache.hadoop.hdfs.server.protocol.VolumeFailureSummary;
 import org.apache.hadoop.ipc.RemoteException;
 import org.apache.hadoop.ipc.StandbyException;
 import org.apache.hadoop.ipc.protobuf.RpcHeaderProtos.RpcResponseHeaderProto.RpcErrorCodeProto;
+import org.apache.hadoop.metrics2.MetricsRecordBuilder;
+import org.apache.hadoop.metrics2.lib.MetricsRegistry;
+import org.apache.hadoop.metrics2.lib.MutableRate;
 import org.apache.hadoop.test.GenericTestUtils;
+import org.apache.hadoop.test.MetricsAsserts;
 import org.apache.hadoop.test.PathUtils;
 import org.apache.hadoop.util.Time;
 import org.apache.log4j.Level;
@@ -74,6 +79,7 @@ import org.junit.Before;
 import org.junit.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
+import org.mockito.internal.util.reflection.Whitebox;
 import org.mockito.invocation.InvocationOnMock;
 import org.mockito.stubbing.Answer;
 
@@ -933,6 +939,262 @@ public class TestBPOfferService {
     } finally {
       bpos.stop();
       bpos.join();
+    }
+  }
+
+  private MetricsRecordBuilder snapRegistry(DataNodeMetrics metrics) {
+    MetricsRegistry registry =
+        (MetricsRegistry) Whitebox.getInternalState(metrics, "registry");
+    MetricsRecordBuilder rb = MetricsAsserts.mockMetricsRecordBuilder();
+    registry.snapshot(rb, true);
+    return rb;
+  }
+
+  @Test(timeout = 60000)
+  public void testCommandTimingMetrics() throws Exception {
+    org.apache.hadoop.metrics2.MetricsSystem ms =
+        org.apache.hadoop.metrics2.lib.DefaultMetricsSystem.instance();
+    String regName = "testCmdTiming-" + System.nanoTime();
+    DataNodeMetrics metrics = ms.register(regName, null,
+        new DataNodeMetrics(regName, "s", new int[0], null));
+    try {
+      Mockito.doReturn(metrics).when(mockDn).getMetrics();
+      BPOfferService mockBpos = Mockito.mock(BPOfferService.class);
+      Mockito.doReturn(mockDn).when(mockBpos).getDataNode();
+      BPServiceActor actor = new BPServiceActor(
+          new InetSocketAddress("127.0.0.1", 19123), null, mockBpos);
+
+      BlockCommand inv1 = new BlockCommand(DatanodeProtocol.DNA_INVALIDATE,
+          FAKE_BPID, new Block[] {
+              new Block(1L, 512L, 1000L), new Block(2L, 512L, 1000L),
+              new Block(3L, 512L, 1000L)});
+      BlockCommand inv2 = new BlockCommand(DatanodeProtocol.DNA_INVALIDATE,
+          FAKE_BPID, new Block[] {
+              new Block(4L, 512L, 1000L), new Block(5L, 512L, 1000L)});
+      BlockCommand invFail = new BlockCommand(DatanodeProtocol.DNA_INVALIDATE,
+          FAKE_BPID, new Block[] {
+              new Block(10L, 512L, 1000L), new Block(11L, 512L, 1000L),
+              new Block(12L, 512L, 1000L), new Block(13L, 512L, 1000L),
+              new Block(14L, 512L, 1000L), new Block(15L, 512L, 1000L),
+              new Block(16L, 512L, 1000L), new Block(17L, 512L, 1000L),
+              new Block(18L, 512L, 1000L), new Block(19L, 512L, 1000L)});
+      DatanodeCommand recCmd = Mockito.mock(DatanodeCommand.class);
+      Mockito.when(recCmd.getAction()).thenReturn(DatanodeProtocol.DNA_RECOVERBLOCK);
+      DatanodeCommand otherCmd = Mockito.mock(DatanodeCommand.class);
+      Mockito.when(otherCmd.getAction()).thenReturn(DatanodeProtocol.DNA_CACHE);
+      DatanodeCommand regCmd = Mockito.mock(DatanodeCommand.class);
+      Mockito.when(regCmd.getAction()).thenReturn(DatanodeProtocol.DNA_REGISTER);
+
+      Mockito.when(mockBpos.processCommandFromActor(Mockito.any(DatanodeCommand.class), Mockito.eq(actor))).thenReturn(true);
+      Mockito.when(mockBpos.processCommandFromActor(Mockito.eq(invFail), Mockito.eq(actor))).thenThrow(new IOException("injected cmd io error"));
+      Mockito.when(mockBpos.processCommandFromActor(Mockito.eq(regCmd), Mockito.eq(actor))).thenReturn(false);
+
+      actor.state = HAServiceState.STANDBY;
+      assertTrue(actor.processCommand(new DatanodeCommand[] {inv1, inv2}));
+      MetricsRecordBuilder rb = snapRegistry(metrics);
+      MetricsAsserts.assertCounter("CommandInvalidateCount", 0L, rb);
+      MetricsAsserts.assertCounter("DnaInvalidateHandledBlocks", 0L, rb);
+
+      actor.state = HAServiceState.ACTIVE;
+      assertTrue(actor.processCommand(
+          new DatanodeCommand[] {inv1, inv2, invFail, recCmd, otherCmd}));
+      rb = snapRegistry(metrics);
+      MetricsAsserts.assertCounter("CommandInvalidateCount", 2L, rb);
+      MetricsAsserts.assertCounter("DnaInvalidateHandledBlocks", 5L, rb);
+      MetricsAsserts.assertCounter("CommandRecoverBlockCount", 1L, rb);
+      MetricsAsserts.assertCounter("CommandOtherCommandCount", 1L, rb);
+      MetricsAsserts.assertCounter("CommandRegisterCount", 0L, rb);
+      assertTrue(MetricsAsserts.getLongCounter("CommandInvalidateNanos", rb)
+          / MetricsAsserts.getLongCounter("CommandInvalidateCount", rb) >= 0);
+
+      assertTrue(!actor.processCommand(new DatanodeCommand[] {regCmd}));
+      rb = snapRegistry(metrics);
+      MetricsAsserts.assertCounter("CommandRegisterCount", 1L, rb);
+      MetricsAsserts.assertCounter("CommandOtherCommandCount", 1L, rb);
+      MetricsAsserts.assertGauge("CommandInFlightAction", -1L, rb);
+      MetricsAsserts.assertGauge("CommandInFlightSinceMs", 0L, rb);
+
+      assertTrue(!actor.processCommand(new DatanodeCommand[] {inv1, regCmd}));
+      rb = snapRegistry(metrics);
+      MetricsAsserts.assertCounter("CommandInvalidateCount", 3L, rb);
+      MetricsAsserts.assertCounter("DnaInvalidateHandledBlocks", 8L, rb);
+
+      assertTrue(actor.processCommand(null));
+      assertTrue(actor.processCommand(new DatanodeCommand[0]));
+      rb = snapRegistry(metrics);
+      MetricsAsserts.assertCounter("CommandInvalidateCount", 3L, rb);
+    } finally {
+      ms.unregisterSource(regName);
+    }
+  }
+
+  @Test(timeout = 60000)
+  public void testCommandInFlightGaugeDuringExecution() throws Exception {
+    org.apache.hadoop.metrics2.MetricsSystem ms =
+        org.apache.hadoop.metrics2.lib.DefaultMetricsSystem.instance();
+    String regName = "testCmdInflight-" + System.nanoTime();
+    DataNodeMetrics metrics = ms.register(regName, null,
+        new DataNodeMetrics(regName, "s", new int[0], null));
+    try {
+      Mockito.doReturn(metrics).when(mockDn).getMetrics();
+      BPOfferService mockBpos = Mockito.mock(BPOfferService.class);
+      Mockito.doReturn(mockDn).when(mockBpos).getDataNode();
+      BPServiceActor actor = new BPServiceActor(
+          new InetSocketAddress("127.0.0.1", 19124), null, mockBpos);
+      actor.state = HAServiceState.ACTIVE;
+
+      final long[] seen = new long[2];
+      DatanodeCommand slowCmd = Mockito.mock(DatanodeCommand.class);
+      Mockito.when(slowCmd.getAction()).thenReturn(DatanodeProtocol.DNA_RECOVERBLOCK);
+      Mockito.when(mockBpos.processCommandFromActor(Mockito.eq(slowCmd), Mockito.eq(actor)))
+          .thenAnswer(new Answer<Object>() {
+            @Override public Object answer(InvocationOnMock invocation) {
+              MetricsRecordBuilder inRb = snapRegistry(metrics);
+              seen[0] = MetricsAsserts.getLongGauge("CommandInFlightAction", inRb);
+              seen[1] = MetricsAsserts.getLongGauge("CommandInFlightSinceMs", inRb);
+              return true;
+            }
+          });
+
+      assertTrue(actor.processCommand(new DatanodeCommand[] {slowCmd}));
+      assertEquals(DatanodeProtocol.DNA_RECOVERBLOCK, seen[0]);
+      assertTrue("in-flight start epoch timestamp must be positive", seen[1] > 0L);
+      MetricsRecordBuilder rb = snapRegistry(metrics);
+      MetricsAsserts.assertGauge("CommandInFlightAction", -1L, rb);
+      MetricsAsserts.assertGauge("CommandInFlightSinceMs", 0L, rb);
+      MetricsAsserts.assertCounter("CommandRecoverBlockCount", 1L, rb);
+    } finally {
+      ms.unregisterSource(regName);
+    }
+  }
+
+  @Test(timeout = 60000)
+  public void testCommandInFlightGaugeNotClearedByStandby() throws Exception {
+    org.apache.hadoop.metrics2.MetricsSystem ms =
+        org.apache.hadoop.metrics2.lib.DefaultMetricsSystem.instance();
+    String regName = "testCmdInflightDual-" + System.nanoTime();
+    final DataNodeMetrics metrics = ms.register(regName, null,
+        new DataNodeMetrics(regName, "s", new int[0], null));
+    final java.util.concurrent.CountDownLatch activeEntered =
+        new java.util.concurrent.CountDownLatch(1);
+    final java.util.concurrent.CountDownLatch releaseActive =
+        new java.util.concurrent.CountDownLatch(1);
+    final long[] standbySeen = new long[1];
+    java.util.concurrent.ExecutorService pool = null;
+    try {
+      BPOfferService mockBpos = Mockito.mock(BPOfferService.class);
+      Mockito.doReturn(mockDn).when(mockBpos).getDataNode();
+      Mockito.doReturn(metrics).when(mockDn).getMetrics();
+
+      final DatanodeCommand slowActiveCmd = Mockito.mock(DatanodeCommand.class);
+      Mockito.when(slowActiveCmd.getAction()).thenReturn(DatanodeProtocol.DNA_INVALIDATE);
+      DatanodeCommand standbyCmd = Mockito.mock(DatanodeCommand.class);
+      Mockito.when(standbyCmd.getAction()).thenReturn(DatanodeProtocol.DNA_CACHE);
+
+      Mockito.when(mockBpos.processCommandFromActor(Mockito.eq(slowActiveCmd), Mockito.any(BPServiceActor.class)))
+          .thenAnswer(new Answer<Object>() {
+            @Override public Object answer(InvocationOnMock invocation) throws Exception {
+              activeEntered.countDown();
+              if (!releaseActive.await(30, java.util.concurrent.TimeUnit.SECONDS)) {
+                throw new AssertionError("Active command was not released in time");
+              }
+              return true;
+            }
+          });
+      Mockito.when(mockBpos.processCommandFromActor(Mockito.eq(standbyCmd), Mockito.any(BPServiceActor.class)))
+          .thenAnswer(new Answer<Object>() {
+            @Override public Object answer(InvocationOnMock invocation) {
+              MetricsRecordBuilder rb = snapRegistry(metrics);
+              standbySeen[0] = MetricsAsserts.getLongGauge("CommandInFlightAction", rb);
+              return true;
+            }
+          });
+
+      BPServiceActor activeActor = new BPServiceActor(
+          new InetSocketAddress("127.0.0.1", 19125), null, mockBpos);
+      activeActor.state = HAServiceState.ACTIVE;
+      BPServiceActor standbyActor = new BPServiceActor(
+          new InetSocketAddress("127.0.0.1", 19126), null, mockBpos);
+      standbyActor.state = HAServiceState.STANDBY;
+
+      pool = java.util.concurrent.Executors.newSingleThreadExecutor();
+      final BPServiceActor fa = activeActor;
+      final DatanodeCommand[] activeCmds = {slowActiveCmd};
+      java.util.concurrent.Future<Boolean> activeFuture = pool.submit(
+          new java.util.concurrent.Callable<Boolean>() {
+            @Override public Boolean call() {
+              return fa.processCommand(activeCmds);
+            }
+          });
+
+      assertTrue("Active command should start within 10s",
+          activeEntered.await(10, java.util.concurrent.TimeUnit.SECONDS));
+      MetricsRecordBuilder rbActive = snapRegistry(metrics);
+      long activeSince = MetricsAsserts.getLongGauge("CommandInFlightSinceMs", rbActive);
+      assertEquals(DatanodeProtocol.DNA_INVALIDATE,
+          MetricsAsserts.getLongGauge("CommandInFlightAction", rbActive));
+      assertTrue(activeSince > 0L);
+
+      assertTrue(standbyActor.processCommand(new DatanodeCommand[] {standbyCmd}));
+      assertEquals("Standby must not overwrite Active in-flight action while executing",
+          DatanodeProtocol.DNA_INVALIDATE, standbySeen[0]);
+      MetricsRecordBuilder rbAfterStandby = snapRegistry(metrics);
+      assertEquals(DatanodeProtocol.DNA_INVALIDATE,
+          MetricsAsserts.getLongGauge("CommandInFlightAction", rbAfterStandby));
+      assertEquals(activeSince,
+          MetricsAsserts.getLongGauge("CommandInFlightSinceMs", rbAfterStandby));
+
+      releaseActive.countDown();
+      assertTrue(activeFuture.get(30, java.util.concurrent.TimeUnit.SECONDS));
+      MetricsRecordBuilder rbDone = snapRegistry(metrics);
+      assertEquals(-1L, MetricsAsserts.getLongGauge("CommandInFlightAction", rbDone));
+      assertEquals(0L, MetricsAsserts.getLongGauge("CommandInFlightSinceMs", rbDone));
+    } finally {
+      releaseActive.countDown();
+      if (pool != null) {
+        pool.shutdownNow();
+      }
+      ms.unregisterSource(regName);
+    }
+  }
+
+  @Test(timeout = 60000)
+  public void testCommandMetricsWrittenOutsideRealBposWriteLock() throws Exception {
+    org.apache.hadoop.metrics2.MetricsSystem ms =
+        org.apache.hadoop.metrics2.lib.DefaultMetricsSystem.instance();
+    String regName = "testCmdRealLock-" + System.nanoTime();
+    DataNodeMetrics metrics = ms.register(regName, null,
+        new DataNodeMetrics(regName, "s", new int[0], null));
+    try {
+      Mockito.doReturn(metrics).when(mockDn).getMetrics();
+      FsDatasetSpi<?> mockFs = Mockito.mock(FsDatasetSpi.class);
+      Mockito.doReturn(mockFs).when(mockDn).getFSDataset();
+
+      final BPOfferService realBpos = new BPOfferService("ns_cmd_lock_test",
+          Lists.newArrayList(new InetSocketAddress("127.0.0.1", 29501)),
+          Lists.newArrayList((InetSocketAddress) null), mockDn);
+      BPServiceActor actor = realBpos.getBPServiceActors().get(0);
+      actor.state = HAServiceState.ACTIVE;
+      Whitebox.setInternalState(realBpos, "bpServiceToActive", actor);
+
+      final java.util.concurrent.locks.ReentrantReadWriteLock rwLock =
+          (java.util.concurrent.locks.ReentrantReadWriteLock) Whitebox.getInternalState(realBpos, "mReadWriteLock");
+      MutableRate checkedRate = Mockito.mock(MutableRate.class);
+      Mockito.doAnswer(new Answer<Object>() {
+        @Override public Object answer(InvocationOnMock invocation) {
+          assertTrue("Metric add must not run under BPOfferService writeLock",
+              !rwLock.isWriteLocked());
+          return null;
+        }
+      }).when(checkedRate).add(Mockito.anyLong());
+      Whitebox.setInternalState(metrics, "commandOtherCommandNanos", checkedRate);
+
+      BlockIdCommand cacheCmd = new BlockIdCommand(
+          DatanodeProtocol.DNA_CACHE, FAKE_BPID, new long[] {1L, 2L});
+      assertTrue(actor.processCommand(new DatanodeCommand[] {cacheCmd}));
+      Mockito.verify(checkedRate, Mockito.times(1)).add(Mockito.anyLong());
+    } finally {
+      ms.unregisterSource(regName);
     }
   }
 }

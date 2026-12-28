@@ -27,6 +27,7 @@ import java.io.Closeable;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
+import java.util.Map;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.List;
@@ -53,7 +54,12 @@ import org.apache.hadoop.hdfs.protocol.ExtendedBlock;
 import org.apache.hadoop.hdfs.protocol.LocatedBlock;
 import org.apache.hadoop.hdfs.server.common.HdfsServerConstants.StartupOption;
 import org.apache.hadoop.io.IOUtils;
+import org.apache.hadoop.hdfs.server.datanode.metrics.DataNodeMetrics;
 import org.apache.hadoop.metrics2.MetricsRecordBuilder;
+import org.apache.hadoop.metrics2.lib.MetricsRegistry;
+import org.apache.hadoop.metrics2.lib.MutableQuantiles;
+import org.apache.hadoop.metrics2.lib.MutableRate;
+import org.apache.hadoop.metrics2.util.Quantile;
 import org.apache.hadoop.test.GenericTestUtils;
 import org.apache.hadoop.test.MetricsAsserts;
 import org.apache.hadoop.util.Time;
@@ -447,6 +453,137 @@ public class TestDataNodeMetrics {
       if (cluster != null) {
         cluster.shutdown();
       }
+    }
+  }
+
+  @Test(timeout = 60000)
+  public void testObservabilityRatesCountAndAvg() throws Exception {
+    org.apache.hadoop.metrics2.MetricsSystem ms =
+        org.apache.hadoop.metrics2.lib.DefaultMetricsSystem.instance();
+    String regName = "testRateAvg-" + System.nanoTime();
+    DataNodeMetrics metrics = ms.register(regName, null,
+        new DataNodeMetrics(regName, "s", new int[0], null));
+    try {
+      String[][] ratePairs = {
+          {"addFinalizeBlockOp", "FinalizeBlockOp"},
+          {"addCheckAndUpdateOp", "CheckAndUpdateOp"},
+          {"addBlockReportCreateCost", "BlockReportsCreateCostMills"}};
+      assertEquals(3, ratePairs.length);
+      for (String[] pair : ratePairs) {
+        java.lang.reflect.Method m =
+            DataNodeMetrics.class.getMethod(pair[0], long.class);
+        m.invoke(metrics, 10L);
+        m.invoke(metrics, 20L);
+        MetricsRecordBuilder rb = MetricsAsserts.getMetrics(ms.getSource(regName));
+        assertEquals("count mismatch for " + pair[1], 2L,
+            MetricsAsserts.getLongCounter(pair[1] + "NumOps", rb));
+        assertEquals("avg mismatch for " + pair[1], 15.0d,
+            MetricsAsserts.getDoubleGauge(pair[1] + "AvgTime", rb), 0.0001d);
+      }
+
+      String[][] lockMsCounters = {
+          {"addCheckAndUpdateLockWaitMs", "CheckAndUpdateLockWaitMs"},
+          {"addFinalizeBlockLockWaitMs", "FinalizeBlockLockWaitMs"},
+          {"addFinalizeBlockLockHoldMs", "FinalizeBlockLockHoldMs"},
+          {"addCheckAndUpdateLockHoldMs", "CheckAndUpdateLockHoldMs"},
+          {"addDirectoryScannerLockWaitMs", "DirectoryScannerLockWaitMs"},
+          {"addDirectoryScannerLockHoldMs", "DirectoryScannerLockHoldMs"},
+          {"addCreateRbwLockWaitMs", "CreateRbwLockWaitMs"},
+          {"addCreateRbwLockHoldMs", "CreateRbwLockHoldMs"},
+          {"addAppendLockWaitMs", "AppendLockWaitMs"},
+          {"addAppendLockHoldMs", "AppendLockHoldMs"},
+          {"addUpdateReplicaLockWaitMs", "UpdateReplicaLockWaitMs"},
+          {"addUpdateReplicaLockHoldMs", "UpdateReplicaLockHoldMs"},
+          {"addDirectoryScannerDiskReportMs", "DirectoryScannerDiskReportMs"},
+          {"addDirectoryScannerSortMs", "DirectoryScannerSortMs"},
+          {"addCommandInvalidateNanos", "CommandInvalidateNanos"},
+          {"addCommandRecoverBlockNanos", "CommandRecoverBlockNanos"},
+          {"addCommandOtherCommandNanos", "CommandOtherCommandNanos"},
+          {"addCommandRegisterNanos", "CommandRegisterNanos"},
+          {"addFinalizeBlockFsyncDirMs", "FinalizeBlockFsyncDirMs"},
+          {"addIbrSendAttemptMs", "IbrSendAttemptMs"}};
+      assertEquals(20, lockMsCounters.length);
+      for (String[] lc : lockMsCounters) {
+        java.lang.reflect.Field lf =
+            DataNodeMetrics.class.getDeclaredField(
+                org.apache.commons.lang.StringUtils.uncapitalize(lc[1]));
+        assertEquals(org.apache.hadoop.metrics2.lib.MutableCounterLong.class, lf.getType());
+        long before = MetricsAsserts.getLongCounter(lc[1], MetricsAsserts.getMetrics(ms.getSource(regName)));
+        java.lang.reflect.Method lm =
+            DataNodeMetrics.class.getMethod(lc[0], long.class);
+        lm.invoke(metrics, 10L);
+        lm.invoke(metrics, 20L);
+        long afterTwo = MetricsAsserts.getLongCounter(lc[1], MetricsAsserts.getMetrics(ms.getSource(regName)));
+        assertEquals("Counter must accumulate ms sum", before + 30L, afterTwo);
+        // Second snapshot must not reset the counter value (no missing scene)
+        lm.invoke(metrics, 5L);
+        long afterThird = MetricsAsserts.getLongCounter(lc[1], MetricsAsserts.getMetrics(ms.getSource(regName)));
+        assertEquals("Counter must not reset on snapshot", afterTwo + 5L, afterThird);
+      }
+      MetricsRecordBuilder rbCounts = MetricsAsserts.getMetrics(ms.getSource(regName));
+      String[] countMetrics = {
+          "CheckAndUpdateLockCount", "FinalizeBlockLockCount", "CreateRbwLockCount",
+          "AppendLockCount", "UpdateReplicaLockCount",
+          "DirectoryScannerLockCount", "CommandInvalidateCount",
+          "CommandRecoverBlockCount", "CommandOtherCommandCount",
+          "CommandRegisterCount", "FinalizeBlockFsyncDirCount",
+          "IbrSendAttemptCount", "DirectoryScannerDiskReportCount",
+          "DirectoryScannerSortCount"};
+      for (String countName : countMetrics) {
+        assertEquals("Count mismatch for " + countName, 3L,
+            MetricsAsserts.getLongCounter(countName, rbCounts));
+      }
+
+      metrics.incrDnaInvalidateHandledBlocks(7L);
+      metrics.incrDirectoryScannerDiffCount(3L);
+      metrics.incrIbrSendFailureCount();
+      metrics.setCommandInFlight(5L, 123456L);
+      MetricsRecordBuilder rb = MetricsAsserts.getMetrics(ms.getSource(regName));
+      MetricsAsserts.assertCounter("DnaInvalidateHandledBlocks", 7L, rb);
+      MetricsAsserts.assertCounter("DirectoryScannerDiffCount", 3L, rb);
+      MetricsAsserts.assertCounter("IbrSendFailureCount", 1L, rb);
+      MetricsAsserts.assertGauge("CommandInFlightAction", 5L, rb);
+      MetricsAsserts.assertGauge("CommandInFlightSinceMs", 123456L, rb);
+      metrics.clearCommandInFlight();
+      MetricsRecordBuilder rb2 = MetricsAsserts.getMetrics(ms.getSource(regName));
+      MetricsAsserts.assertGauge("CommandInFlightAction", -1L, rb2);
+      MetricsAsserts.assertGauge("CommandInFlightSinceMs", 0L, rb2);
+
+      for (String fname : new String[] {
+          "finalizeBlockOp", "checkAndUpdateOp", "blockReportsCreateCostMills",
+          "checkAndUpdateLockWaitMs", "finalizeBlockLockWaitMs",
+          "finalizeBlockLockHoldMs", "checkAndUpdateLockHoldMs",
+          "commandInvalidateNanos", "commandRecoverBlockNanos",
+          "commandOtherCommandNanos", "commandRegisterNanos",
+          "dnaInvalidateHandledBlocks", "commandInFlightAction",
+          "commandInFlightSinceMs", "finalizeBlockFsyncDirMs",
+          "directoryScannerDiskReportMs",
+          "directoryScannerLockWaitMs", "directoryScannerSortMs",
+          "directoryScannerLockHoldMs", "directoryScannerDiffCount",
+          "ibrSendAttemptMs",
+          "ibrSendFailureCount", "createRbwLockWaitMs",
+          "createRbwLockHoldMs", "appendLockWaitMs", "appendLockHoldMs",
+          "updateReplicaLockWaitMs", "updateReplicaLockHoldMs"}) {
+        assertTrue(fname + " must use @Metric annotation",
+            DataNodeMetrics.class.getDeclaredField(fname)
+                .isAnnotationPresent(
+                    org.apache.hadoop.metrics2.annotation.Metric.class));
+      }
+
+      String[] removedQuantileFields = {
+          "finalizeBlockLockWaitMsQuantiles", "finalizeBlockLockHoldMsQuantiles",
+          "checkAndUpdateLockHoldMsQuantiles", "commandInvalidateNanosQuantiles",
+          "directoryScannerLockHoldMsQuantiles"};
+      for (String fname : removedQuantileFields) {
+        try {
+          DataNodeMetrics.class.getDeclaredField(fname);
+          fail("Quantile field must be removed: " + fname);
+        } catch (NoSuchFieldException expected) {
+          // expected: all self-introduced quantiles removed
+        }
+      }
+    } finally {
+      ms.unregisterSource(regName);
     }
   }
 

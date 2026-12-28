@@ -73,6 +73,7 @@ import org.apache.hadoop.hdfs.server.common.Storage;
 import org.apache.hadoop.hdfs.server.datanode.BlockMetadataHeader;
 import org.apache.hadoop.hdfs.server.datanode.DataNode;
 import org.apache.hadoop.hdfs.server.datanode.metrics.DataNodeMetricHelper;
+import org.apache.hadoop.hdfs.server.datanode.metrics.DataNodeMetrics;
 import org.apache.hadoop.hdfs.server.datanode.DataStorage;
 import org.apache.hadoop.hdfs.server.datanode.DatanodeUtil;
 import org.apache.hadoop.hdfs.server.datanode.Replica;
@@ -1158,7 +1159,10 @@ class FsDatasetImpl implements FsDatasetSpi<FsVolumeImpl> {
   @Override  // FsDatasetSpi
   public ReplicaHandler append(ExtendedBlock b,
       long newGS, long expectedBlockLen) throws IOException {
+    long startTimeMs = Time.monotonicNow();
+    long tHoldStart = 0L;
     try (AutoCloseableLock lock = datasetLock.acquire()) {
+      tHoldStart = Time.monotonicNow();
       // If the block was successfully finalized because all packets
       // were successfully processed at the Datanode but the ack for
       // some of the packets were not received by the client. The client
@@ -1192,6 +1196,13 @@ class FsDatasetImpl implements FsDatasetSpi<FsVolumeImpl> {
         throw e;
       }
       return new ReplicaHandler(replica, ref);
+    } finally {
+      DataNodeMetrics metrics = datanode.getMetrics();
+      if (metrics != null && tHoldStart > 0) {
+        long tEnd = Time.monotonicNow();
+        metrics.addAppendLockWaitMs(tHoldStart - startTimeMs);
+        metrics.addAppendLockHoldMs(tEnd - tHoldStart);
+      }
     }
   }
   
@@ -1360,7 +1371,10 @@ class FsDatasetImpl implements FsDatasetSpi<FsVolumeImpl> {
   public ReplicaHandler createRbw(
       StorageType storageType, String storageId, ExtendedBlock b,
       boolean allowLazyPersist) throws IOException {
+    long startTimeMs = Time.monotonicNow();
+    long tHoldStart = 0L;
     try (AutoCloseableLock lock = datasetLock.acquire()) {
+      tHoldStart = Time.monotonicNow();
       ReplicaInfo replicaInfo = volumeMap.get(b.getBlockPoolId(),
           b.getBlockId());
       if (replicaInfo != null) {
@@ -1417,6 +1431,13 @@ class FsDatasetImpl implements FsDatasetSpi<FsVolumeImpl> {
 
       volumeMap.add(b.getBlockPoolId(), newReplicaInfo.getReplicaInfo());
       return new ReplicaHandler(newReplicaInfo, ref);
+    } finally {
+      DataNodeMetrics metrics = datanode.getMetrics();
+      if (metrics != null && tHoldStart > 0) {
+        long tEnd = Time.monotonicNow();
+        metrics.addCreateRbwLockWaitMs(tHoldStart - startTimeMs);
+        metrics.addCreateRbwLockHoldMs(tEnd - tHoldStart);
+      }
     }
   }
 
@@ -1693,7 +1714,9 @@ class FsDatasetImpl implements FsDatasetSpi<FsVolumeImpl> {
     ReplicaInfo replicaInfo = null;
     ReplicaInfo finalizedReplicaInfo = null;
     long startTimeMs = Time.monotonicNow();
+    long tHoldStart = 0L;
     try (AutoCloseableLock lock = datasetLock.acquire()) {
+      tHoldStart = Time.monotonicNow();
       if (Thread.interrupted()) {
         // Don't allow data modifications from interrupted threads
         throw new IOException("Cannot finalize block from Interrupted Thread");
@@ -1706,8 +1729,13 @@ class FsDatasetImpl implements FsDatasetSpi<FsVolumeImpl> {
       }
       finalizedReplicaInfo = finalizeReplica(b.getBlockPoolId(), replicaInfo);
     } finally {
-      long finalizeBlockMs = Time.monotonicNow() - startTimeMs;
-      datanode.getMetrics().addFinalizeBlockOp(finalizeBlockMs);
+      DataNodeMetrics metrics = datanode.getMetrics();
+      if (metrics != null && tHoldStart > 0) {
+        long tEnd = Time.monotonicNow();
+        metrics.addFinalizeBlockOp(tEnd - startTimeMs);
+        metrics.addFinalizeBlockLockWaitMs(tHoldStart - startTimeMs);
+        metrics.addFinalizeBlockLockHoldMs(tEnd - tHoldStart);
+      }
     }
     /*
      * Sync the directory after rename from tmp/rbw to Finalized if
@@ -1717,11 +1745,16 @@ class FsDatasetImpl implements FsDatasetSpi<FsVolumeImpl> {
      */
     if (fsyncDir && finalizedReplicaInfo instanceof FinalizedReplica
         && replicaInfo instanceof LocalReplica) {
+      long tFsyncStart = Time.monotonicNow();
       FinalizedReplica finalizedReplica =
           (FinalizedReplica) finalizedReplicaInfo;
       finalizedReplica.fsyncDirectory();
       LocalReplica localReplica = (LocalReplica) replicaInfo;
       localReplica.fsyncDirectory();
+      DataNodeMetrics metrics = datanode.getMetrics();
+      if (metrics != null) {
+        metrics.addFinalizeBlockFsyncDirMs(Time.monotonicNow() - tFsyncStart);
+      }
     }
   }
 
@@ -2341,7 +2374,9 @@ class FsDatasetImpl implements FsDatasetSpi<FsVolumeImpl> {
     Block corruptBlock = null;
     ReplicaInfo memBlockInfo;
     long startTimeMs = Time.monotonicNow();
+    long tHoldStart = 0L;
     try (AutoCloseableLock lock = datasetLock.acquire()) {
+      tHoldStart = Time.monotonicNow();
       memBlockInfo = volumeMap.get(bpid, blockId);
       if (memBlockInfo != null &&
           memBlockInfo.getState() != ReplicaState.FINALIZED) {
@@ -2517,8 +2552,13 @@ class FsDatasetImpl implements FsDatasetSpi<FsVolumeImpl> {
         memBlockInfo.setNumBytes(memBlockInfo.getBlockDataLength());
       }
     } finally {
-      long checkAndUpdateMs = Time.monotonicNow() - startTimeMs;
-      datanode.getMetrics().addCheckAndUpdateOp(checkAndUpdateMs);
+      DataNodeMetrics metrics = datanode.getMetrics();
+      if (metrics != null && tHoldStart > 0) {
+        long tEnd = Time.monotonicNow();
+        metrics.addCheckAndUpdateOp(tEnd - startTimeMs);
+        metrics.addCheckAndUpdateLockWaitMs(tHoldStart - startTimeMs);
+        metrics.addCheckAndUpdateLockHoldMs(tEnd - tHoldStart);
+      }
     }
 
     // Send corrupt block report outside the lock
@@ -2652,7 +2692,10 @@ class FsDatasetImpl implements FsDatasetSpi<FsVolumeImpl> {
                                     final long recoveryId,
                                     final long newBlockId,
                                     final long newlength) throws IOException {
+    long startTimeMs = Time.monotonicNow();
+    long tHoldStart = 0L;
     try (AutoCloseableLock lock = datasetLock.acquire()) {
+      tHoldStart = Time.monotonicNow();
       //get replica
       final String bpid = oldBlock.getBlockPoolId();
       final ReplicaInfo replica = volumeMap.get(bpid, oldBlock.getBlockId());
@@ -2708,6 +2751,13 @@ class FsDatasetImpl implements FsDatasetSpi<FsVolumeImpl> {
       checkReplicaFiles(finalized);
 
       return finalized;
+    } finally {
+      DataNodeMetrics metrics = datanode.getMetrics();
+      if (metrics != null && tHoldStart > 0) {
+        long tEnd = Time.monotonicNow();
+        metrics.addUpdateReplicaLockWaitMs(tHoldStart - startTimeMs);
+        metrics.addUpdateReplicaLockHoldMs(tEnd - tHoldStart);
+      }
     }
   }
 

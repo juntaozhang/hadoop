@@ -48,9 +48,12 @@ import org.apache.hadoop.hdfs.protocol.UnregisteredNodeException;
 import org.apache.hadoop.hdfs.protocolPB.DatanodeLifelineProtocolClientSideTranslatorPB;
 import org.apache.hadoop.hdfs.protocolPB.DatanodeProtocolClientSideTranslatorPB;
 import org.apache.hadoop.hdfs.server.common.IncorrectVersionException;
+import org.apache.hadoop.hdfs.server.datanode.metrics.DataNodeMetrics;
 import org.apache.hadoop.hdfs.server.namenode.FSNamesystem;
+import org.apache.hadoop.hdfs.server.protocol.BlockCommand;
 import org.apache.hadoop.hdfs.server.protocol.BlockReportContext;
 import org.apache.hadoop.hdfs.server.protocol.DatanodeCommand;
+import org.apache.hadoop.hdfs.server.protocol.DatanodeProtocol;
 import org.apache.hadoop.hdfs.server.protocol.DatanodeRegistration;
 import org.apache.hadoop.hdfs.server.protocol.DatanodeStorage;
 import org.apache.hadoop.hdfs.server.protocol.DisallowedDatanodeException;
@@ -872,12 +875,45 @@ class BPServiceActor implements Runnable {
   boolean processCommand(DatanodeCommand[] cmds) {
     if (cmds != null) {
       for (DatanodeCommand cmd : cmds) {
+        DataNodeMetrics metrics = dn.getMetrics();
+        int action = cmd != null ? cmd.getAction() : -1;
+        long startNs = System.nanoTime();
+        boolean inflightSet = metrics != null && cmd != null
+            && state == HAServiceState.ACTIVE;
+        if (inflightSet) {
+          metrics.setCommandInFlight(action, System.currentTimeMillis());
+        }
+        boolean executed = false;
         try {
           if (bpos.processCommandFromActor(cmd, this) == false) {
             return false;
           }
+          executed = true;
         } catch (IOException ioe) {
           LOG.warn("Error processing datanode Command", ioe);
+        } finally {
+          if (inflightSet) {
+            metrics.clearCommandInFlight();
+          }
+          if (metrics != null && cmd != null) {
+            long elapsedNs = Math.max(0L, System.nanoTime() - startNs);
+            if (action == DatanodeProtocol.DNA_REGISTER) {
+              metrics.addCommandRegisterNanos(elapsedNs);
+            } else if (executed && state == HAServiceState.ACTIVE) {
+              if (action == DatanodeProtocol.DNA_INVALIDATE) {
+                metrics.addCommandInvalidateNanos(elapsedNs);
+                if (cmd instanceof BlockCommand
+                    && ((BlockCommand) cmd).getBlocks() != null) {
+                  metrics.incrDnaInvalidateHandledBlocks(
+                      ((BlockCommand) cmd).getBlocks().length);
+                }
+              } else if (action == DatanodeProtocol.DNA_RECOVERBLOCK) {
+                metrics.addCommandRecoverBlockNanos(elapsedNs);
+              } else {
+                metrics.addCommandOtherCommandNanos(elapsedNs);
+              }
+            }
+          }
         }
       }
     }

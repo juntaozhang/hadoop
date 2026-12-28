@@ -50,6 +50,7 @@ import org.apache.hadoop.hdfs.protocol.Block;
 import org.apache.hadoop.hdfs.server.datanode.fsdataset.FsDatasetSpi;
 import org.apache.hadoop.hdfs.server.datanode.fsdataset.FsVolumeSpi;
 import org.apache.hadoop.hdfs.server.datanode.fsdataset.FsVolumeSpi.ScanInfo;
+import org.apache.hadoop.hdfs.server.datanode.metrics.DataNodeMetrics;
 import org.apache.hadoop.util.Daemon;
 import org.apache.hadoop.util.StopWatch;
 import org.apache.hadoop.util.Time;
@@ -393,7 +394,11 @@ public class DirectoryScanner implements Runnable {
     Map<String, ScanInfo[]> diskReport = getDiskReport();
 
     // Hold FSDataset lock to prevent further changes to the block map
+    long tWaitStart = Time.monotonicNow();
+    long tHoldStart = 0L;
+    long sortMs = 0L;
     try(AutoCloseableLock lock = dataset.acquireDatasetLock()) {
+      tHoldStart = Time.monotonicNow();
       for (Entry<String, ScanInfo[]> entry : diskReport.entrySet()) {
         String bpid = entry.getKey();
         ScanInfo[] blockpoolReport = entry.getValue();
@@ -405,7 +410,9 @@ public class DirectoryScanner implements Runnable {
         
         statsRecord.totalBlocks = blockpoolReport.length;
         final List<ReplicaInfo> bl = dataset.getFinalizedBlocks(bpid);
+        long tSortStart = Time.monotonicNow();
         Collections.sort(bl); // Sort based on blockId
+        sortMs += Time.monotonicNow() - tSortStart;
   
         int d = 0; // index for blockpoolReport
         int m = 0; // index for memReprot
@@ -472,7 +479,22 @@ public class DirectoryScanner implements Runnable {
         }
         LOG.info(statsRecord.toString());
       } //end for
-    } //end synchronized
+    } finally {
+      if (tHoldStart > 0) {
+        long tEnd = Time.monotonicNow();
+        long diffCount = 0L;
+        for (LinkedList<ScanInfo> diff : diffs.values()) {
+          diffCount += diff.size();
+        }
+        DataNodeMetrics metrics = datanode.getMetrics();
+        if (metrics != null) {
+          metrics.addDirectoryScannerLockWaitMs(tHoldStart - tWaitStart);
+          metrics.addDirectoryScannerSortMs(sortMs);
+          metrics.addDirectoryScannerLockHoldMs(tEnd - tHoldStart);
+          metrics.incrDirectoryScannerDiffCount(diffCount);
+        }
+      }
+    }
   }
 
   /**
@@ -517,6 +539,7 @@ public class DirectoryScanner implements Runnable {
    */
   @VisibleForTesting
   public Map<String, ScanInfo[]> getDiskReport() {
+    long tDiskStart = Time.monotonicNow();
     ScanInfoPerBlockPool list = new ScanInfoPerBlockPool();
     ScanInfoPerBlockPool[] dirReports = null;
     // First get list of data directories
@@ -570,6 +593,10 @@ public class DirectoryScanner implements Runnable {
           list.addAll(report);
         }
       }
+    }
+    DataNodeMetrics metrics = datanode.getMetrics();
+    if (metrics != null) {
+      metrics.addDirectoryScannerDiskReportMs(Time.monotonicNow() - tDiskStart);
     }
     return list.toSortedArrays();
   }

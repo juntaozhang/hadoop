@@ -160,6 +160,84 @@ public class DataNodeMetrics {
   private MutableCounterLong ecReconstructionDecodingTimeMillis;
   @Metric("Milliseconds spent on write by erasure coding worker")
   private MutableCounterLong ecReconstructionWriteTimeMillis;
+  @Metric("Cumulative check and update dataset lock wait time sum in ms")
+  private MutableCounterLong checkAndUpdateLockWaitMs;
+  @Metric("Cumulative check and update lock acquisition count")
+  private MutableCounterLong checkAndUpdateLockCount;
+  @Metric("Cumulative finalize block dataset lock wait time sum in ms")
+  private MutableCounterLong finalizeBlockLockWaitMs;
+  @Metric("Cumulative finalize block lock hold time sum in ms")
+  private MutableCounterLong finalizeBlockLockHoldMs;
+  @Metric("Cumulative finalize block lock acquisition count")
+  private MutableCounterLong finalizeBlockLockCount;
+  @Metric("Cumulative check and update lock hold time sum in ms")
+  private MutableCounterLong checkAndUpdateLockHoldMs;
+  @Metric("Cumulative Active DNA_INVALIDATE handler time sum in ns")
+  private MutableCounterLong commandInvalidateNanos;
+  @Metric("Count of Active DNA_INVALIDATE timed handlers")
+  private MutableCounterLong commandInvalidateCount;
+  @Metric("Cumulative Active DNA_RECOVERBLOCK execution time sum in ns")
+  private MutableCounterLong commandRecoverBlockNanos;
+  @Metric("Count of Active DNA_RECOVERBLOCK executions")
+  private MutableCounterLong commandRecoverBlockCount;
+  @Metric("Cumulative other Active command execution time sum in ns")
+  private MutableCounterLong commandOtherCommandNanos;
+  @Metric("Count of other executed Active commands")
+  private MutableCounterLong commandOtherCommandCount;
+  @Metric("Cumulative DNA_REGISTER attempt time sum in ns")
+  private MutableCounterLong commandRegisterNanos;
+  @Metric("Count of DNA_REGISTER attempts")
+  private MutableCounterLong commandRegisterCount;
+  @Metric("Requested blocks of executed Active DNA_INVALIDATE commands")
+  private MutableCounterLong dnaInvalidateHandledBlocks;
+  @Metric("Current in-flight command action code (-1 when idle)")
+  private MutableGaugeLong commandInFlightAction;
+  @Metric("Current in-flight command start epoch ms (0 when idle)")
+  private MutableGaugeLong commandInFlightSinceMs;
+  @Metric("Cumulative finalize block fsyncDir outside-lock time sum in ms")
+  private MutableCounterLong finalizeBlockFsyncDirMs;
+  @Metric("Count of finalize block fsyncDir executions")
+  private MutableCounterLong finalizeBlockFsyncDirCount;
+  @Metric("Cumulative DirectoryScanner getDiskReport time sum in ms")
+  private MutableCounterLong directoryScannerDiskReportMs;
+  @Metric("Count of DirectoryScanner disk reports")
+  private MutableCounterLong directoryScannerDiskReportCount;
+  @Metric("Cumulative DirectoryScanner dataset lock wait time sum in ms")
+  private MutableCounterLong directoryScannerLockWaitMs;
+  @Metric("Cumulative DirectoryScanner sort time sum in ms")
+  private MutableCounterLong directoryScannerSortMs;
+  @Metric("Count of DirectoryScanner sorts")
+  private MutableCounterLong directoryScannerSortCount;
+  @Metric("Cumulative DirectoryScanner lock hold time sum in ms")
+  private MutableCounterLong directoryScannerLockHoldMs;
+  @Metric("Cumulative DirectoryScanner lock acquisition count")
+  private MutableCounterLong directoryScannerLockCount;
+  @Metric("Total diff entries found by DirectoryScanner")
+  private MutableCounterLong directoryScannerDiffCount;
+  @Metric("Cumulative IBR send attempt time sum in ms including failures")
+  private MutableCounterLong ibrSendAttemptMs;
+  @Metric("Count of IBR send attempts")
+  private MutableCounterLong ibrSendAttemptCount;
+  @Metric("IBR send failure count")
+  private MutableCounterLong ibrSendFailureCount;
+  @Metric("Cumulative create RBW dataset lock wait time sum in ms")
+  private MutableCounterLong createRbwLockWaitMs;
+  @Metric("Cumulative create RBW dataset lock hold time sum in ms")
+  private MutableCounterLong createRbwLockHoldMs;
+  @Metric("Cumulative create RBW lock acquisition count")
+  private MutableCounterLong createRbwLockCount;
+  @Metric("Cumulative append dataset lock wait time sum in ms")
+  private MutableCounterLong appendLockWaitMs;
+  @Metric("Cumulative append dataset lock hold time sum in ms")
+  private MutableCounterLong appendLockHoldMs;
+  @Metric("Cumulative append lock acquisition count")
+  private MutableCounterLong appendLockCount;
+  @Metric("Cumulative update replica under recovery dataset lock wait time sum in ms")
+  private MutableCounterLong updateReplicaLockWaitMs;
+  @Metric("Cumulative update replica under recovery dataset lock hold time sum in ms")
+  private MutableCounterLong updateReplicaLockHoldMs;
+  @Metric("Cumulative update replica lock acquisition count")
+  private MutableCounterLong updateReplicaLockCount;
 
   final MetricsRegistry registry = new MetricsRegistry("datanode");
   final String name;
@@ -535,5 +613,121 @@ public class DataNodeMetrics {
 
   public void incrECReconstructionDecodingTime(long millis) {
     ecReconstructionDecodingTimeMillis.incr(millis);
+  }
+
+
+  public void addCheckAndUpdateLockWaitMs(long latency) {
+    checkAndUpdateLockWaitMs.incr(latency);
+    checkAndUpdateLockCount.incr();
+  }
+
+  public void addFinalizeBlockLockWaitMs(long latency) {
+    finalizeBlockLockWaitMs.incr(latency);
+    finalizeBlockLockCount.incr();
+  }
+
+  public void addFinalizeBlockLockHoldMs(long latency) {
+    finalizeBlockLockHoldMs.incr(latency);
+  }
+
+  public void addCheckAndUpdateLockHoldMs(long latency) {
+    checkAndUpdateLockHoldMs.incr(latency);
+  }
+
+  public void addCommandInvalidateNanos(long latency) {
+    commandInvalidateNanos.incr(latency);
+    commandInvalidateCount.incr();
+  }
+
+  public void addCommandRecoverBlockNanos(long latency) {
+    commandRecoverBlockNanos.incr(latency);
+    commandRecoverBlockCount.incr();
+  }
+
+  public void addCommandOtherCommandNanos(long latency) {
+    commandOtherCommandNanos.incr(latency);
+    commandOtherCommandCount.incr();
+  }
+
+  public void addCommandRegisterNanos(long latency) {
+    commandRegisterNanos.incr(latency);
+    commandRegisterCount.incr();
+  }
+
+  public void incrDnaInvalidateHandledBlocks(long delta) {
+    dnaInvalidateHandledBlocks.incr(delta);
+  }
+
+  public void setCommandInFlight(long action, long sinceEpochMs) {
+    commandInFlightAction.set(action);
+    commandInFlightSinceMs.set(sinceEpochMs);
+  }
+
+  public void clearCommandInFlight() {
+    setCommandInFlight(-1L, 0L);
+  }
+
+  public void addFinalizeBlockFsyncDirMs(long latency) {
+    finalizeBlockFsyncDirMs.incr(latency);
+    finalizeBlockFsyncDirCount.incr();
+  }
+
+  public void addDirectoryScannerDiskReportMs(long latency) {
+    directoryScannerDiskReportMs.incr(latency);
+    directoryScannerDiskReportCount.incr();
+  }
+
+  public void addDirectoryScannerLockWaitMs(long latency) {
+    directoryScannerLockWaitMs.incr(latency);
+    directoryScannerLockCount.incr();
+  }
+
+  public void addDirectoryScannerSortMs(long latency) {
+    directoryScannerSortMs.incr(latency);
+    directoryScannerSortCount.incr();
+  }
+
+  public void addDirectoryScannerLockHoldMs(long latency) {
+    directoryScannerLockHoldMs.incr(latency);
+  }
+
+  public void incrDirectoryScannerDiffCount(long delta) {
+    directoryScannerDiffCount.incr(delta);
+  }
+
+  public void addIbrSendAttemptMs(long latency) {
+    ibrSendAttemptMs.incr(latency);
+    ibrSendAttemptCount.incr();
+  }
+
+  public void incrIbrSendFailureCount() {
+    ibrSendFailureCount.incr();
+  }
+
+  public void addCreateRbwLockWaitMs(long latency) {
+    createRbwLockWaitMs.incr(latency);
+    createRbwLockCount.incr();
+  }
+
+  public void addCreateRbwLockHoldMs(long latency) {
+    createRbwLockHoldMs.incr(latency);
+  }
+
+  public void addAppendLockWaitMs(long latency) {
+    appendLockWaitMs.incr(latency);
+    appendLockCount.incr();
+  }
+
+  public void addAppendLockHoldMs(long latency) {
+    appendLockHoldMs.incr(latency);
+  }
+
+  public void addUpdateReplicaLockWaitMs(long latency) {
+    updateReplicaLockWaitMs.incr(latency);
+    updateReplicaLockCount.incr();
+  }
+
+  public void addUpdateReplicaLockHoldMs(long latency) {
+    updateReplicaLockHoldMs.incr(latency);
   }
 }

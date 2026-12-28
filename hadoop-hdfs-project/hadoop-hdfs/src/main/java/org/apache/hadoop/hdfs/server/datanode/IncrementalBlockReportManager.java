@@ -221,7 +221,9 @@ class IncrementalBlockReportManager {
         // blocks back onto our queue, but only in the case where we
         // didn't put something newer in the meantime.
         putMissing(reports);
+        dnMetrics.incrIbrSendFailureCount();
       }
+      dnMetrics.addIbrSendAttemptMs(monotonicNow() - startTime);
     }
   }
 

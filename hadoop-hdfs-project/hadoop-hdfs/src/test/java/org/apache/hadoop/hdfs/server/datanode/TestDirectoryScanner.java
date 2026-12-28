@@ -72,6 +72,8 @@ import org.apache.hadoop.hdfs.server.datanode.fsdataset.impl.FsVolumeImpl;
 import org.apache.hadoop.hdfs.server.datanode.fsdataset.impl.LazyPersistTestCase;
 import org.apache.hadoop.io.IOUtils;
 import org.apache.hadoop.test.GenericTestUtils;
+import org.apache.hadoop.test.MetricsAsserts;
+import org.apache.hadoop.metrics2.MetricsRecordBuilder;
 import org.apache.hadoop.util.Time;
 import org.junit.Before;
 import org.junit.Test;
@@ -1086,6 +1088,75 @@ public class TestDirectoryScanner {
     final Path filePath = new Path(fileName);
     for (int i = 0; i < numFiles; i++) {
       DFSTestUtil.createFile(fs, filePath, 1, (short) 1, 0);
+    }
+  }
+
+  @Test(timeout = 300000)
+  public void testDirectoryScannerStageMetrics() throws Exception {
+    Configuration conf = new HdfsConfiguration();
+    conf.setLong(DFSConfigKeys.DFS_BLOCK_SIZE_KEY, BLOCK_LENGTH);
+    conf.setInt(DFSConfigKeys.DFS_BYTES_PER_CHECKSUM_KEY, 1);
+    cluster = new MiniDFSCluster.Builder(conf).numDataNodes(1).build();
+    try {
+      cluster.waitActive();
+      DataNode dataNode = cluster.getDataNodes().get(0);
+      bpid = cluster.getNamesystem().getBlockPoolId();
+      fds = DataNodeTestUtils.getFSDataset(dataNode);
+      client = cluster.getFileSystem().getClient();
+      scanner = new DirectoryScanner(dataNode, fds, conf);
+      scanner.setRetainDiffs(true);
+
+      createFile("obsScan", BLOCK_LENGTH, false);
+      scanner.reconcile();
+
+      String metricName = dataNode.getMetrics().name();
+      MetricsRecordBuilder rb = MetricsAsserts.getMetrics(metricName);
+      long disk0 = MetricsAsserts.getLongCounter("DirectoryScannerDiskReportCount", rb);
+      long wait0 = MetricsAsserts.getLongCounter("DirectoryScannerLockWaitMs", rb);
+      long sort0 = MetricsAsserts.getLongCounter("DirectoryScannerSortCount", rb);
+      long hold0 = MetricsAsserts.getLongCounter("DirectoryScannerLockHoldMs", rb);
+      long diff0 = MetricsAsserts.getLongCounter("DirectoryScannerDiffCount", rb);
+
+      ReplicaInfo rep = FsDatasetTestUtil.getReplicas(fds, bpid).iterator().next();
+      assertTrue(rep.blockDataExists());
+      FsVolumeSpi.ScanInfo staleScan =
+          new FsVolumeSpi.ScanInfo(rep.getBlockId(), null, null, rep.getVolume());
+      long cu0 = MetricsAsserts.getLongCounter("CheckAndUpdateOpNumOps", rb);
+      long cuHold0 = MetricsAsserts.getLongCounter("CheckAndUpdateLockHoldMs", rb);
+
+      dataNode.getFSDataset().checkAndUpdate(bpid, staleScan);
+      rb = MetricsAsserts.getMetrics(metricName);
+      assertEquals(cu0 + 1,
+          MetricsAsserts.getLongCounter("CheckAndUpdateOpNumOps", rb));
+      assertTrue(MetricsAsserts.getLongCounter("CheckAndUpdateLockHoldMs", rb) >= cuHold0);
+      assertTrue(FsDatasetTestUtil.fetchReplicaInfo(fds, bpid, rep.getBlockId()) != null);
+
+      truncateBlockFile();
+      scanner.reconcile();
+
+      rb = MetricsAsserts.getMetrics(metricName);
+      LinkedList<FsVolumeSpi.ScanInfo> diffsForBp = scanner.diffs.get(bpid);
+      assertNotNull(diffsForBp);
+      assertEquals(diff0 + diffsForBp.size(),
+          MetricsAsserts.getLongCounter("DirectoryScannerDiffCount", rb));
+      assertEquals(disk0 + 1,
+          MetricsAsserts.getLongCounter("DirectoryScannerDiskReportCount", rb));
+      assertTrue(MetricsAsserts.getLongCounter("DirectoryScannerLockWaitMs", rb) >= wait0);
+      assertEquals(sort0 + 1,
+          MetricsAsserts.getLongCounter("DirectoryScannerSortCount", rb));
+      long holdSum = MetricsAsserts.getLongCounter("DirectoryScannerLockHoldMs", rb);
+      assertTrue(holdSum >= hold0);
+
+      long sortCount = MetricsAsserts.getLongCounter("DirectoryScannerSortCount", rb);
+      long diskCount = MetricsAsserts.getLongCounter("DirectoryScannerDiskReportCount", rb);
+      double sortAvg = (double) MetricsAsserts.getLongCounter("DirectoryScannerSortMs", rb) / sortCount;
+      double diskAvg = (double) MetricsAsserts.getLongCounter("DirectoryScannerDiskReportMs", rb) / diskCount;
+      assertTrue(sortCount > 0 && diskCount > 0 && sortAvg >= 0 && holdSum >= 0 && diskAvg >= 0);
+    } finally {
+      if (cluster != null) {
+        cluster.shutdown();
+        cluster = null;
+      }
     }
   }
 }
