@@ -416,6 +416,38 @@ public class TestDataNodeMetrics {
     }
   }
 
+  /**
+   * Minimal backport subset of HDFS-15242: only FinalizeBlockOp is asserted here
+   * (unrelated createRbw/createTemporary metrics are not part of this patch).
+   */
+  @Test
+  public void testFsDatasetMetrics() throws Exception {
+    Configuration conf = new HdfsConfiguration();
+    MiniDFSCluster cluster = new MiniDFSCluster.Builder(conf).build();
+    try {
+      cluster.waitActive();
+      DataNode datanode = cluster.getDataNodes().get(0);
+
+      MetricsRecordBuilder rb = getMetrics(datanode.getMetrics().name());
+      assertCounter("FinalizeBlockOpNumOps", 0L, rb);
+      assertCounter("CheckAndUpdateOpNumOps", 0L, rb);
+
+      DistributedFileSystem fs = cluster.getFileSystem();
+      Path testFile = new Path("/testBlockMetrics.txt");
+      FSDataOutputStream fout = fs.create(testFile);
+      fout.write(new byte[1]);
+      fout.hsync();
+      fout.close();
+
+      rb = getMetrics(datanode.getMetrics().name());
+      assertCounter("FinalizeBlockOpNumOps", 1L, rb);
+    } finally {
+      if (cluster != null) {
+        cluster.shutdown();
+      }
+    }
+  }
+
   private void verifyBlockLocations(DistributedFileSystem fs, Path p,
       int expected) throws IOException, TimeoutException, InterruptedException {
     final LocatedBlock lb =
