@@ -49,19 +49,25 @@ import org.apache.hadoop.hdfs.server.common.HdfsServerConstants;
 import org.apache.hadoop.hdfs.server.common.Storage;
 import org.apache.hadoop.hdfs.server.common.Storage.StorageDirectory;
 import org.apache.hadoop.hdfs.server.common.StorageInfo;
+import org.apache.hadoop.hdfs.server.datanode.BlockMetadataHeader;
 import org.apache.hadoop.hdfs.server.datanode.BlockScanner;
 import org.apache.hadoop.hdfs.server.datanode.DNConf;
 import org.apache.hadoop.hdfs.server.datanode.DataNode;
 import org.apache.hadoop.hdfs.server.datanode.DataNodeTestUtils;
 import org.apache.hadoop.hdfs.server.datanode.DataStorage;
+import org.apache.hadoop.hdfs.server.datanode.FileIoProvider;
 import org.apache.hadoop.hdfs.server.datanode.FinalizedReplica;
+import org.apache.hadoop.hdfs.server.datanode.ReplicaAlreadyExistsException;
 import org.apache.hadoop.hdfs.server.datanode.ReplicaHandler;
+import org.apache.hadoop.hdfs.server.datanode.ReplicaInPipeline;
 import org.apache.hadoop.hdfs.server.datanode.ReplicaInfo;
 import org.apache.hadoop.hdfs.server.datanode.ShortCircuitRegistry;
 import org.apache.hadoop.hdfs.server.datanode.StorageLocation;
 import org.apache.hadoop.hdfs.server.datanode.fsdataset.FsDatasetSpi;
 import org.apache.hadoop.hdfs.server.datanode.fsdataset.FsDatasetSpi.FsVolumeReferences;
 import org.apache.hadoop.hdfs.server.datanode.fsdataset.FsVolumeSpi;
+import org.apache.hadoop.hdfs.server.datanode.fsdataset.VolumeChoosingPolicy;
+import org.apache.hadoop.hdfs.server.datanode.metrics.DataNodeMetrics;
 import org.apache.hadoop.hdfs.server.protocol.NamespaceInfo;
 import org.apache.hadoop.io.MultipleIOException;
 import org.apache.hadoop.metrics2.MetricsRecordBuilder;
@@ -69,11 +75,13 @@ import org.apache.hadoop.test.GenericTestUtils;
 import org.apache.hadoop.test.LambdaTestUtils;
 import org.apache.hadoop.test.MetricsAsserts;
 import org.apache.hadoop.util.AutoCloseableLock;
+import org.apache.hadoop.util.DataChecksum;
 import org.apache.hadoop.util.FakeTimer;
 import org.apache.hadoop.util.StringUtils;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Matchers;
 import org.mockito.Mockito;
 
@@ -84,7 +92,11 @@ import java.io.OutputStreamWriter;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.lang.reflect.Field;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -106,10 +118,13 @@ import static org.mockito.Matchers.any;
 import static org.mockito.Matchers.anyListOf;
 import static org.mockito.Matchers.anyString;
 import static org.mockito.Matchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import org.slf4j.Logger;
@@ -1051,6 +1066,715 @@ public class TestFsDatasetImpl {
     } finally {
       cluster.shutdown();
     }
+  }
+
+  private interface HookAction {
+    void run(File f) throws Exception;
+  }
+
+  private FsVolumeList getFsVolumeList() throws Exception {
+    Field dsField = FsDatasetImpl.class.getDeclaredField("volumes");
+    dsField.setAccessible(true);
+    return (FsVolumeList) dsField.get(dataset);
+  }
+
+  @SuppressWarnings("unchecked")
+  private List<FsVolumeImpl> getLiveVolumes() throws Exception {
+    Field listField = FsVolumeList.class.getDeclaredField("volumes");
+    listField.setAccessible(true);
+    return (List<FsVolumeImpl>) listField.get(getFsVolumeList());
+  }
+
+  private void installCreateFileHook(final HookAction hook) throws Exception {
+    setFileIoProviderOnVolumes(new FileIoProvider(conf, null) {
+      @Override
+      public boolean createFile(FsVolumeSpi volume, File f)
+          throws IOException {
+        boolean created = super.createFile(volume, f);
+        try {
+          hook.run(f);
+        } catch (IOException e) {
+          throw e;
+        } catch (Exception e) {
+          throw new IOException(e);
+        }
+        return created;
+      }
+    });
+  }
+
+  private void installFailCreateFileHook(
+      final IOException toThrow) throws Exception {
+    setFileIoProviderOnVolumes(new FileIoProvider(conf, null) {
+      @Override
+      public boolean createFile(FsVolumeSpi volume, File f)
+          throws IOException {
+        throw toThrow;
+      }
+    });
+  }
+
+  private void setFileIoProviderOnVolumes(FileIoProvider provider)
+      throws Exception {
+    Field fip = FsVolumeImpl.class.getDeclaredField("fileIoProvider");
+    fip.setAccessible(true);
+    Field bpsFip = BlockPoolSlice.class.getDeclaredField("fileIoProvider");
+    bpsFip.setAccessible(true);
+    for (FsVolumeImpl v : new ArrayList<>(getLiveVolumes())) {
+      fip.set(v, provider);
+      for (String bpid : BLOCK_POOL_IDS) {
+        bpsFip.set(v.getBlockPoolSlice(bpid), provider);
+      }
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private void installChooseVolumeHook(final HookAction hook) throws Exception {
+    Field vc = FsVolumeList.class.getDeclaredField("blockChooser");
+    vc.setAccessible(true);
+    FsVolumeList vl = getFsVolumeList();
+    final VolumeChoosingPolicy<FsVolumeImpl> delegate =
+        (VolumeChoosingPolicy<FsVolumeImpl>) vc.get(vl);
+    vc.set(vl, new VolumeChoosingPolicy<FsVolumeImpl>() {
+      @Override
+      public FsVolumeImpl chooseVolume(List<FsVolumeImpl> volumes,
+          long replicaSize, String storageId) throws IOException {
+        try {
+          hook.run(null);
+        } catch (IOException e) {
+          throw e;
+        } catch (Exception e) {
+          throw new IOException(e);
+        }
+        return delegate.chooseVolume(volumes, replicaSize, storageId);
+      }
+    });
+  }
+
+  private void forceChooseVolume(final FsVolumeImpl target) throws Exception {
+    Field vc = FsVolumeList.class.getDeclaredField("blockChooser");
+    vc.setAccessible(true);
+    vc.set(getFsVolumeList(), new VolumeChoosingPolicy<FsVolumeImpl>() {
+      @Override
+      public FsVolumeImpl chooseVolume(List<FsVolumeImpl> volumes,
+          long replicaSize, String storageId) {
+        if (!volumes.contains(target)) {
+          throw new IllegalStateException("Target volume is not active: "
+              + target);
+        }
+        return target;
+      }
+    });
+  }
+
+  private boolean canAcquireDatasetLockWithin1s(final FsDatasetImpl ds) {
+    final CountDownLatch acquired = new CountDownLatch(1);
+    Thread t = new Thread(new Runnable() {
+      @Override
+      public void run() {
+        try (AutoCloseableLock lock = ds.acquireDatasetLock()) {
+          acquired.countDown();
+        }
+      }
+    });
+    t.start();
+    try {
+      return acquired.await(1, TimeUnit.SECONDS);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      return false;
+    }
+  }
+
+  private long sumVolumeNumBlocks(List<FsVolumeImpl> volumes) {
+    long sum = 0;
+    for (FsVolumeImpl v : volumes) {
+      sum += v.getNumBlocks();
+    }
+    return sum;
+  }
+
+  private long sumReservedForReplicas(List<FsVolumeImpl> volumes) {
+    long sum = 0;
+    for (FsVolumeImpl v : volumes) {
+      sum += v.getReservedForReplicas();
+    }
+    return sum;
+  }
+
+  @Test(timeout = 60000)
+  public void testCreateRbwIoOutsideDatasetLock() throws Exception {
+    final AtomicBoolean lockFreeInCreate = new AtomicBoolean(true);
+    final AtomicBoolean lockFreeInChoose = new AtomicBoolean(true);
+    final AtomicInteger chooseCalls = new AtomicInteger(0);
+    final AtomicInteger createCalls = new AtomicInteger(0);
+    installChooseVolumeHook(ignored -> {
+      chooseCalls.incrementAndGet();
+      lockFreeInChoose.set(lockFreeInChoose.get() &&
+          canAcquireDatasetLockWithin1s(dataset));
+    });
+    installCreateFileHook(ignored -> {
+      createCalls.incrementAndGet();
+      lockFreeInCreate.set(lockFreeInCreate.get() &&
+          canAcquireDatasetLockWithin1s(dataset));
+    });
+
+    ExtendedBlock eb = new ExtendedBlock(BLOCK_POOL_IDS[0],
+        new Block(910001L, 4096L, 1001L));
+    ReplicaHandler rh = dataset.createRbw(StorageType.DISK, null, eb, false);
+    try {
+      assertTrue(createCalls.get() > 0);
+      assertTrue(lockFreeInCreate.get());
+      assertTrue(chooseCalls.get() > 0);
+      assertTrue(lockFreeInChoose.get());
+      ReplicaInfo r = dataset.getReplicaInfo(BLOCK_POOL_IDS[0], eb.getBlockId());
+      assertEquals(HdfsServerConstants.ReplicaState.RBW, r.getState());
+      assertTrue(r.blockDataExists());
+      try {
+        dataset.createRbw(StorageType.DISK, null, eb, false);
+        fail("Expected ReplicaAlreadyExistsException for duplicate block");
+      } catch (ReplicaAlreadyExistsException expected) {
+      }
+    } finally {
+      rh.close();
+    }
+  }
+
+  @Test(timeout = 60000)
+  public void testCreateRbwSlowIoDoesNotBlockOthers() throws Exception {
+    final CountDownLatch ioEntered = new CountDownLatch(1);
+    final CountDownLatch releaseIo = new CountDownLatch(1);
+    final AtomicBoolean blockNextCall = new AtomicBoolean(true);
+    installCreateFileHook(ignored -> {
+      if (blockNextCall.compareAndSet(true, false)) {
+        ioEntered.countDown();
+        releaseIo.await(10, TimeUnit.SECONDS);
+      }
+    });
+
+    final ExtendedBlock eb1 = new ExtendedBlock(BLOCK_POOL_IDS[0],
+        new Block(920001L, 4096L, 1001L));
+    ExtendedBlock eb2 = new ExtendedBlock(BLOCK_POOL_IDS[0],
+        new Block(920002L, 4096L, 1001L));
+    // This test requires eb1/eb2 to map to different createRbw striped locks.
+    assertNotEquals(920001L & 1023L, 920002L & 1023L);
+    final AtomicReference<ReplicaHandler> h1 =
+        new AtomicReference<>();
+    Thread t1 = new Thread(() -> {
+      try {
+        h1.set(dataset.createRbw(StorageType.DISK, null, eb1, false));
+      } catch (IOException e) {
+        throw new RuntimeException(e);
+      }
+    });
+    t1.start();
+    assertTrue(ioEntered.await(5, TimeUnit.SECONDS));
+    try {
+      assertTrue(canAcquireDatasetLockWithin1s(dataset));
+      ReplicaHandler h2 = dataset.createRbw(StorageType.DISK, null, eb2, false);
+      try {
+        assertNotNull(h2.getReplica());
+        assertNull(h1.get());
+      } finally {
+        h2.close();
+      }
+    } finally {
+      releaseIo.countDown();
+      t1.join(5000);
+    }
+    assertFalse(t1.isAlive());
+    assertNotNull(h1.get());
+    h1.get().close();
+  }
+
+  @Test(timeout = 60000)
+  public void testCreateRbwConcurrentSameBlock() throws Exception {
+    final int threads = 16;
+    final ExtendedBlock eb = new ExtendedBlock(BLOCK_POOL_IDS[0],
+        new Block(930001L, 4096L, 1001L));
+    final CountDownLatch start = new CountDownLatch(1);
+    final AtomicInteger successes = new AtomicInteger(0);
+    final AtomicInteger alreadyExists = new AtomicInteger(0);
+    final AtomicInteger otherErrors = new AtomicInteger(0);
+    final List<ReplicaHandler> handlers = new ArrayList<>();
+    List<Thread> pool = new ArrayList<>();
+    for (int i = 0; i < threads; i++) {
+      Thread t = new Thread(() -> {
+        try {
+          start.await();
+          ReplicaHandler rh =
+              dataset.createRbw(StorageType.DISK, null, eb, false);
+          synchronized (handlers) {
+            handlers.add(rh);
+          }
+          successes.incrementAndGet();
+        } catch (ReplicaAlreadyExistsException e) {
+          alreadyExists.incrementAndGet();
+        } catch (Exception e) {
+          otherErrors.incrementAndGet();
+        }
+      });
+      t.start();
+      pool.add(t);
+    }
+    long numBefore = sumVolumeNumBlocks(getLiveVolumes());
+    start.countDown();
+    for (Thread t : pool) {
+      t.join(10000);
+      assertFalse(t.isAlive());
+    }
+    try {
+      assertEquals(1, successes.get());
+      assertEquals(threads - 1, alreadyExists.get());
+      assertEquals(0, otherErrors.get());
+      assertNotNull(dataset.getReplicaInfo(BLOCK_POOL_IDS[0], eb.getBlockId()));
+      assertEquals(numBefore + 1, sumVolumeNumBlocks(getLiveVolumes()));
+      int fileCount = 0;
+      for (FsVolumeImpl vol : getLiveVolumes()) {
+        File blockFile = new File(vol.getBlockPoolSlice(
+            BLOCK_POOL_IDS[0]).getRbwDir(), eb.getBlockName());
+        if (blockFile.exists()) {
+          fileCount++;
+        }
+      }
+      assertEquals(1, fileCount);
+    } finally {
+      for (ReplicaHandler rh : handlers) {
+        rh.close();
+      }
+    }
+  }
+
+  @Test(timeout = 60000)
+  public void testCreateRbwCommitFailureRollback() throws Exception {
+    final List<FsVolumeImpl> vols = new ArrayList<>(getLiveVolumes());
+    final List<FsVolumeImpl> liveList = getLiveVolumes();
+    final List<FsVolumeImpl> backup = new ArrayList<>(liveList);
+    final AtomicReference<File> failedFile = new AtomicReference<>();
+    final long beforeReserved = sumReservedForReplicas(vols);
+    final long beforeNumBlocks = sumVolumeNumBlocks(vols);
+
+    installCreateFileHook(f -> {
+      failedFile.set(f);
+      liveList.clear();
+    });
+    ExtendedBlock eb1 = new ExtendedBlock(BLOCK_POOL_IDS[0],
+        new Block(940001L, 4096L, 1001L));
+    try {
+      dataset.createRbw(StorageType.DISK, null, eb1, false);
+      fail("Expected IOException when volume removed before commit");
+    } catch (IOException expected) {
+    }
+    assertNull(dataset.volumeMap.get(BLOCK_POOL_IDS[0], eb1.getBlockId()));
+    assertFalse(failedFile.get().exists());
+    assertEquals(beforeReserved, sumReservedForReplicas(vols));
+    assertEquals(beforeNumBlocks, sumVolumeNumBlocks(vols));
+
+    liveList.addAll(backup);
+    failedFile.set(null);
+    final AtomicBoolean once = new AtomicBoolean(true);
+    final long resBeforePartB = sumReservedForReplicas(vols);
+    final long numBeforePartB = sumVolumeNumBlocks(vols);
+    final List<ReplicaHandler> crossHandlers = new ArrayList<>();
+    installCreateFileHook(f -> {
+      if (once.compareAndSet(true, false)) {
+        failedFile.set(f);
+        ExtendedBlock ebCross = new ExtendedBlock(BLOCK_POOL_IDS[0],
+            new Block(940002L, 4096L, 1001L));
+        crossHandlers.add(dataset.createTemporary(
+            StorageType.DISK, null, ebCross, false));
+      }
+    });
+    ExtendedBlock eb2 = new ExtendedBlock(BLOCK_POOL_IDS[0],
+        new Block(940002L, 4096L, 1001L));
+    try {
+      dataset.createRbw(StorageType.DISK, null, eb2, false);
+      fail("Expected ReplicaAlreadyExistsException on conflict");
+    } catch (ReplicaAlreadyExistsException expected) {
+    } finally {
+      for (ReplicaHandler rh : crossHandlers) {
+        rh.close();
+      }
+    }
+    ReplicaInfo inMap = dataset.volumeMap.get(BLOCK_POOL_IDS[0], eb2.getBlockId());
+    assertNotNull(inMap);
+    assertEquals(HdfsServerConstants.ReplicaState.TEMPORARY, inMap.getState());
+    assertTrue(inMap.blockDataExists());
+    assertFalse(failedFile.get().exists());
+    assertEquals(resBeforePartB + eb2.getNumBytes(),
+        sumReservedForReplicas(vols));
+    assertEquals(numBeforePartB + 1, sumVolumeNumBlocks(vols));
+  }
+
+  @Test(timeout = 60000)
+  public void testCreateRbwRollbackKeepsConvertRbwFile() throws Exception {
+    final List<FsVolumeImpl> live = getLiveVolumes();
+    final List<FsVolumeImpl> backup = new ArrayList<>(live);
+    live.remove(1);
+    final List<FsVolumeImpl> volumesToCount = new ArrayList<>(live);
+
+    final CountDownLatch fileCreated = new CountDownLatch(1);
+    final CountDownLatch releaseCreate = new CountDownLatch(1);
+    final AtomicBoolean pauseFirst = new AtomicBoolean(true);
+    installCreateFileHook(f -> {
+      if (pauseFirst.compareAndSet(true, false)) {
+        fileCreated.countDown();
+        releaseCreate.await(10, TimeUnit.SECONDS);
+      }
+    });
+
+    final ExtendedBlock eb = new ExtendedBlock(BLOCK_POOL_IDS[0],
+        new Block(950001L, 0L, 1001L));
+    final AtomicReference<Throwable> errorFromA =
+        new AtomicReference<>();
+    Thread threadA = new Thread(() -> {
+      try {
+        dataset.createRbw(StorageType.DISK, null, eb, false);
+        errorFromA.set(new AssertionError("Expected createRbw to fail"));
+      } catch (Exception e) {
+        errorFromA.set(e);
+      }
+    });
+
+    ReplicaHandler tempHandler = null;
+    try {
+      threadA.start();
+      assertTrue(fileCreated.await(5, TimeUnit.SECONDS));
+
+      tempHandler = dataset.createTemporary(
+          StorageType.DISK, null, eb, false);
+      File metaFile = new File(tempHandler.getReplica().getReplicaInfo().getMetadataURI());
+      try (java.io.DataOutputStream out =
+          new java.io.DataOutputStream(new FileOutputStream(metaFile))) {
+        BlockMetadataHeader.writeHeader(out,
+            DataChecksum.newDataChecksum(DataChecksum.Type.CRC32, 512));
+      }
+      ReplicaInPipeline converted = dataset.convertTemporaryToRbw(eb);
+      ReplicaInfo committed = converted.getReplicaInfo();
+      assertEquals(HdfsServerConstants.ReplicaState.RBW, committed.getState());
+      assertTrue(committed.blockDataExists());
+      long numBlocksAfterConvert = sumVolumeNumBlocks(volumesToCount);
+
+      releaseCreate.countDown();
+      threadA.join(5000);
+      assertFalse(threadA.isAlive());
+      assertTrue(errorFromA.get() instanceof ReplicaAlreadyExistsException);
+
+      assertSame(committed, dataset.volumeMap.get(
+          BLOCK_POOL_IDS[0], eb.getBlockId()));
+      assertTrue("Committed convertTemporaryToRbw file must not be deleted",
+          committed.blockDataExists());
+      assertEquals(numBlocksAfterConvert, sumVolumeNumBlocks(volumesToCount));
+    } finally {
+      releaseCreate.countDown();
+      threadA.join(5000);
+      live.clear();
+      live.addAll(backup);
+      if (tempHandler != null) {
+        tempHandler.close();
+      }
+    }
+  }
+
+  @Test(timeout = 60000)
+  public void testCreateRbwSlowIoLockMetrics() throws Exception {
+    DataNodeMetrics mockMetrics = mock(DataNodeMetrics.class);
+    when(datanode.getMetrics()).thenReturn(mockMetrics);
+    final AtomicBoolean sleepOnce = new AtomicBoolean(true);
+    installCreateFileHook(f -> {
+      if (sleepOnce.compareAndSet(true, false)) {
+        Thread.sleep(1500);
+      }
+    });
+
+    ExtendedBlock eb = new ExtendedBlock(BLOCK_POOL_IDS[0],
+        new Block(960001L, 4096L, 1001L));
+    ReplicaHandler rh = dataset.createRbw(StorageType.DISK, null, eb, false);
+    rh.close();
+
+    ArgumentCaptor<Long> holdCaptor = ArgumentCaptor.forClass(Long.class);
+    verify(mockMetrics, atLeastOnce())
+        .addCreateRbwLockHoldMs(holdCaptor.capture());
+    for (Long holdMs : holdCaptor.getAllValues()) {
+      assertTrue("HoldMs should exclude slow IO outside datasetLock, got "
+          + holdMs, holdMs < 500L);
+    }
+  }
+
+  @Test(timeout = 60000)
+  public void testCreateRbwAllowLazyPersistFallback() throws Exception {
+    DataNodeMetrics mockMetrics = mock(DataNodeMetrics.class);
+    when(datanode.getMetrics()).thenReturn(mockMetrics);
+    ExtendedBlock eb = new ExtendedBlock(BLOCK_POOL_IDS[0],
+        new Block(970001L, 4096L, 1001L));
+    ReplicaHandler rh = dataset.createRbw(StorageType.DISK, null, eb, true);
+    try {
+      ReplicaInfo r = dataset.getReplicaInfo(BLOCK_POOL_IDS[0], eb.getBlockId());
+      assertEquals(HdfsServerConstants.ReplicaState.RBW, r.getState());
+      assertTrue(r.blockDataExists());
+      try {
+        dataset.createRbw(StorageType.DISK, null, eb, true);
+        fail("Expected ReplicaAlreadyExistsException for duplicate block");
+      } catch (ReplicaAlreadyExistsException expected) {
+      }
+    } finally {
+      rh.close();
+    }
+  }
+
+  private long sumVolumeRefs(List<FsVolumeImpl> volumes) {
+    long sum = 0;
+    for (FsVolumeImpl v : volumes) {
+      sum += v.getReferenceCount();
+    }
+    return sum;
+  }
+
+  @Test(timeout = 60000)
+  public void testCreateRbwCreateFileIoFailureRollback() throws Exception {
+    final List<FsVolumeImpl> vols = new ArrayList<>(getLiveVolumes());
+    final long beforeReserved = sumReservedForReplicas(vols);
+    final long beforeNumBlocks = sumVolumeNumBlocks(vols);
+    final long beforeRefs = sumVolumeRefs(vols);
+    final IOException injected =
+        new IOException("Injected disk failure on createFile");
+    installFailCreateFileHook(injected);
+
+    ExtendedBlock eb = new ExtendedBlock(BLOCK_POOL_IDS[0],
+        new Block(980001L, 4096L, 1001L));
+    try {
+      dataset.createRbw(StorageType.DISK, null, eb, false);
+      fail("Expected injected IOException to propagate");
+    } catch (IOException e) {
+      assertSame("Original IOException must be preserved in cause chain", injected, e.getCause());
+    }
+    assertNull(dataset.volumeMap.get(BLOCK_POOL_IDS[0], eb.getBlockId()));
+    assertEquals(beforeReserved, sumReservedForReplicas(vols));
+    assertEquals(beforeNumBlocks, sumVolumeNumBlocks(vols));
+    assertEquals(beforeRefs, sumVolumeRefs(vols));
+    for (FsVolumeImpl vol : vols) {
+      File leftover = new File(vol.getBlockPoolSlice(
+          BLOCK_POOL_IDS[0]).getRbwDir(), eb.getBlockName());
+      assertFalse("No leftover rbw file expected", leftover.exists());
+    }
+  }
+
+  @Test(timeout = 60000)
+  public void testCreateRbwConcurrentRemoveVolume() throws Exception {
+    final List<FsVolumeImpl> vols = new ArrayList<>(getLiveVolumes());
+    final FsVolumeImpl target = vols.get(0);
+    forceChooseVolume(target);
+    final StorageLocation targetLoc = target.getStorageLocation();
+    final long beforeReserved = sumReservedForReplicas(vols);
+    final long beforeNumBlocks = sumVolumeNumBlocks(vols);
+
+    final CountDownLatch fileCreated = new CountDownLatch(1);
+    final CountDownLatch releaseCreate = new CountDownLatch(1);
+    final AtomicBoolean pauseFirst = new AtomicBoolean(true);
+    installCreateFileHook(f -> {
+      if (pauseFirst.compareAndSet(true, false)) {
+        fileCreated.countDown();
+        if (!releaseCreate.await(20, TimeUnit.SECONDS)) {
+          throw new IOException("Timed out waiting to release createRbw IO");
+        }
+      }
+    });
+
+    final ExtendedBlock eb = new ExtendedBlock(BLOCK_POOL_IDS[0],
+        new Block(991001L, 4096L, 1001L));
+    final AtomicReference<Throwable> errorFromA = new AtomicReference<>();
+    final AtomicReference<Throwable> errorFromB = new AtomicReference<>();
+    final CountDownLatch removeDone = new CountDownLatch(1);
+    Thread threadA = new Thread(() -> {
+      try {
+        dataset.createRbw(StorageType.DISK, null, eb, false);
+        errorFromA.set(new AssertionError("Expected createRbw to fail"));
+      } catch (Throwable t) {
+        errorFromA.set(t);
+      }
+    });
+    Thread threadB = new Thread(() -> {
+      try {
+        Set<StorageLocation> toRemove = new HashSet<>();
+        toRemove.add(targetLoc);
+        dataset.removeVolumes(toRemove, true);
+      } catch (Throwable t) {
+        errorFromB.set(t);
+      } finally {
+        removeDone.countDown();
+      }
+    });
+
+    try {
+      threadA.start();
+      assertTrue("createRbw did not reach file creation", fileCreated.await(5, TimeUnit.SECONDS));
+      threadB.start();
+
+      long deadline = System.currentTimeMillis() + 5000;
+      while (getLiveVolumes().contains(target)
+          && System.currentTimeMillis() < deadline) {
+        Thread.sleep(20);
+      }
+      assertFalse("Target volume was not removed from volumes list",
+          getLiveVolumes().contains(target));
+      assertFalse("removeVolumes should wait for createRbw's volume ref",
+          removeDone.await(200, TimeUnit.MILLISECONDS));
+
+      releaseCreate.countDown();
+      threadA.join(10000);
+      assertFalse("createRbw thread hung", threadA.isAlive());
+      assertTrue("removeVolumes did not finish after ref release",
+          removeDone.await(10000, TimeUnit.MILLISECONDS));
+      threadB.join(5000);
+      assertFalse("removeVolumes thread hung", threadB.isAlive());
+    } finally {
+      releaseCreate.countDown();
+      threadA.join(5000);
+      threadB.join(5000);
+    }
+
+    assertNull("removeVolumes failed: " + errorFromB.get(), errorFromB.get());
+    assertTrue("Expected IOException from createRbw, got " + errorFromA.get(),
+        errorFromA.get() instanceof IOException);
+    assertNull(dataset.volumeMap.get(BLOCK_POOL_IDS[0], eb.getBlockId()));
+    assertEquals(beforeReserved, sumReservedForReplicas(vols));
+    assertEquals(beforeNumBlocks, sumVolumeNumBlocks(vols));
+    File leftover = new File(target.getBlockPoolSlice(
+        BLOCK_POOL_IDS[0]).getRbwDir(), eb.getBlockName());
+    assertFalse("Rolled back rbw file must not remain on disk", leftover.exists());
+    assertEquals(0, target.getReferenceCount());
+    assertEquals(NUM_INIT_VOLUMES - 1, getNumVolumes());
+  }
+
+  @Test(timeout = 60000)
+  public void testCreateRbwRollbackKeepsNumBlocksWhenCleanupFails() throws Exception {
+    final List<FsVolumeImpl> liveList = getLiveVolumes();
+    final List<FsVolumeImpl> backup = new ArrayList<>(liveList);
+    final List<FsVolumeImpl> vols = new ArrayList<>(liveList);
+    final long beforeReserved = sumReservedForReplicas(vols);
+    final long beforeNumBlocks = sumVolumeNumBlocks(vols);
+    final AtomicBoolean failDelete = new AtomicBoolean(true);
+    final AtomicReference<File> createdFile = new AtomicReference<>();
+    DataNodeMetrics mockMetrics = mock(DataNodeMetrics.class);
+    when(datanode.getMetrics()).thenReturn(mockMetrics);
+
+    setFileIoProviderOnVolumes(new FileIoProvider(conf, null) {
+      @Override
+      public boolean createFile(FsVolumeSpi volume, File f) throws IOException {
+        boolean created = super.createFile(volume, f);
+        createdFile.set(f);
+        liveList.clear(); // Simulate volume removal before commit.
+        return created;
+      }
+
+      @Override
+      public boolean fullyDelete(FsVolumeSpi volume, File dir) {
+        if (failDelete.get()) {
+          return false;
+        }
+        return super.fullyDelete(volume, dir);
+      }
+    });
+
+    ExtendedBlock eb1 = new ExtendedBlock(BLOCK_POOL_IDS[0],
+        new Block(992001L, 4096L, 1001L));
+    try {
+      dataset.createRbw(StorageType.DISK, null, eb1, false);
+      fail("Expected IOException when volume removed before commit");
+    } catch (IOException expected) {
+    }
+
+    assertNull(dataset.volumeMap.get(BLOCK_POOL_IDS[0], eb1.getBlockId()));
+    assertTrue("Orphan file should remain when unlink fails",
+        createdFile.get().exists());
+    final File eb1Orphan = createdFile.get();
+    assertEquals("numBlocks must not roll back while file is still on disk",
+        beforeNumBlocks + 1, sumVolumeNumBlocks(vols));
+    assertEquals(beforeReserved, sumReservedForReplicas(vols));
+    verify(mockMetrics).incrCreateRbwRollbackCleanupFailureCount();
+    verify(mockMetrics).addCreateRbwRollbackLockWaitMs(Mockito.anyLong());
+    verify(mockMetrics).addCreateRbwRollbackLockHoldMs(Mockito.anyLong());
+
+    // When deletion succeeds afterwards, rollback must undo numBlocks again.
+    liveList.clear();
+    liveList.addAll(backup);
+    failDelete.set(false);
+    ExtendedBlock eb2 = new ExtendedBlock(BLOCK_POOL_IDS[0],
+        new Block(992002L, 4096L, 1001L));
+    try {
+      dataset.createRbw(StorageType.DISK, null, eb2, false);
+      fail("Expected IOException when volume removed before commit");
+    } catch (IOException expected) {
+    } finally {
+      failDelete.set(false);
+      liveList.clear();
+      liveList.addAll(backup);
+    }
+
+    assertNull(dataset.volumeMap.get(BLOCK_POOL_IDS[0], eb2.getBlockId()));
+    assertFalse(createdFile.get().exists());
+    assertEquals(beforeNumBlocks + 1, sumVolumeNumBlocks(vols));
+    assertEquals(beforeReserved, sumReservedForReplicas(vols));
+    verify(mockMetrics, Mockito.times(1))
+        .incrCreateRbwRollbackCleanupFailureCount();
+    verify(mockMetrics, Mockito.times(2))
+        .addCreateRbwRollbackLockWaitMs(Mockito.anyLong());
+    verify(mockMetrics, Mockito.times(2))
+        .addCreateRbwRollbackLockHoldMs(Mockito.anyLong());
+    // Clean up the eb1 orphan intentionally kept by the failed-unlink phase.
+    assertTrue(eb1Orphan.delete());
+  }
+
+  @Test(timeout = 60000)
+  public void testCreateRbwRollbackDeleteExceptionPreservesOriginal()
+      throws Exception {
+    final List<FsVolumeImpl> liveList = getLiveVolumes();
+    final List<FsVolumeImpl> backup = new ArrayList<>(liveList);
+    final List<FsVolumeImpl> vols = new ArrayList<>(liveList);
+    final long beforeReserved = sumReservedForReplicas(vols);
+    final long beforeNumBlocks = sumVolumeNumBlocks(vols);
+    final long beforeRefs = sumVolumeRefs(vols);
+    final AtomicReference<File> createdFile = new AtomicReference<>();
+    final SecurityException injected =
+        new SecurityException("Injected unlink permission denial");
+    DataNodeMetrics mockMetrics = mock(DataNodeMetrics.class);
+    when(datanode.getMetrics()).thenReturn(mockMetrics);
+
+    setFileIoProviderOnVolumes(new FileIoProvider(conf, null) {
+      @Override
+      public boolean createFile(FsVolumeSpi volume, File f) throws IOException {
+        boolean created = super.createFile(volume, f);
+        createdFile.set(f);
+        liveList.clear(); // Simulate volume removal before commit.
+        return created;
+      }
+
+      @Override
+      public boolean fullyDelete(FsVolumeSpi volume, File dir) {
+        throw injected; // FileIoProvider.fullyDelete rethrows unchecked errors.
+      }
+    });
+
+    ExtendedBlock eb = new ExtendedBlock(BLOCK_POOL_IDS[0],
+        new Block(993001L, 4096L, 1001L));
+    try {
+      dataset.createRbw(StorageType.DISK, null, eb, false);
+      fail("Expected original commit IOException");
+    } catch (IOException e) {
+      assertTrue("Original commit exception must not be masked, got: " + e,
+          e.getMessage() != null
+              && e.getMessage().contains("Volume removed during createRbw"));
+    } finally {
+      liveList.clear();
+      liveList.addAll(backup);
+    }
+
+    assertNull(dataset.volumeMap.get(BLOCK_POOL_IDS[0], eb.getBlockId()));
+    assertTrue(createdFile.get().exists());
+    assertEquals(beforeNumBlocks + 1, sumVolumeNumBlocks(vols));
+    assertEquals(beforeReserved, sumReservedForReplicas(vols));
+    assertEquals(beforeRefs, sumVolumeRefs(vols));
+    verify(mockMetrics).incrCreateRbwRollbackCleanupFailureCount();
   }
 
   private void assertDatasetLockReleased(FsDatasetSpi<?> ds) throws Exception {

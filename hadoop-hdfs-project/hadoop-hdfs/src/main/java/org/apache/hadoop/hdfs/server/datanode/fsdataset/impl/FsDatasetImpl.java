@@ -257,6 +257,7 @@ class FsDatasetImpl implements FsDatasetSpi<FsVolumeImpl> {
   final RamDiskAsyncLazyPersistService asyncLazyPersistService;
 
   private static final int MAX_BLOCK_EVICTIONS_PER_ITERATION = 3;
+  private static final int CREATE_RBW_LOCKS = 1024;
 
   private final int smallBufferSize;
 
@@ -268,6 +269,7 @@ class FsDatasetImpl implements FsDatasetSpi<FsVolumeImpl> {
   @VisibleForTesting
   final AutoCloseableLock datasetLock;
   private final Condition datasetLockCondition;
+  private final Object[] createRbwLocks = new Object[CREATE_RBW_LOCKS];
   
   /**
    * An FSDataset has a directory where it loads its data files.
@@ -288,6 +290,9 @@ class FsDatasetImpl implements FsDatasetSpi<FsVolumeImpl> {
             TimeUnit.MILLISECONDS),
           300));
     this.datasetLockCondition = datasetLock.newCondition();
+    for (int i = 0; i < createRbwLocks.length; i++) {
+      createRbwLocks[i] = new Object();
+    }
 
     // The number of volumes required for operation is the total number
     // of volumes minus the number of failed volumes we can tolerate.
@@ -1371,72 +1376,161 @@ class FsDatasetImpl implements FsDatasetSpi<FsVolumeImpl> {
   public ReplicaHandler createRbw(
       StorageType storageType, String storageId, ExtendedBlock b,
       boolean allowLazyPersist) throws IOException {
-    long startTimeMs = Time.monotonicNow();
-    long tHoldStart = 0L;
-    try (AutoCloseableLock lock = datasetLock.acquire()) {
-      tHoldStart = Time.monotonicNow();
-      ReplicaInfo replicaInfo = volumeMap.get(b.getBlockPoolId(),
-          b.getBlockId());
-      if (replicaInfo != null) {
-        throw new ReplicaAlreadyExistsException("Block " + b +
-            " already exists in state " + replicaInfo.getState() +
-            " and thus cannot be created.");
-      }
-      // create a new block
+    int lockIndex = (int) (b.getBlockId() & (CREATE_RBW_LOCKS - 1));
+    synchronized (createRbwLocks[lockIndex]) {
       FsVolumeReference ref = null;
+      ReplicaInPipeline newReplicaInfo = null;
+      boolean added = false;
+      boolean lockedMeasured = false;
+      long waitMs = 0L;
+      long holdMs = 0L;
+      try {
+        ReplicaInfo replicaInfo = volumeMap.get(b.getBlockPoolId(),
+            b.getBlockId());
+        if (replicaInfo != null) {
+          throw new ReplicaAlreadyExistsException("Block " + b +
+              " already exists in state " + replicaInfo.getState() +
+              " and thus cannot be created.");
+        }
 
-      // Use ramdisk only if block size is a multiple of OS page size.
-      // This simplifies reservation for partially used replicas
-      // significantly.
-      if (allowLazyPersist &&
-          lazyWriter != null &&
-          b.getNumBytes() % cacheManager.getOsPageSize() == 0 &&
-          reserveLockedMemory(b.getNumBytes())) {
-        try {
-          // First try to place the block on a transient volume.
-          ref = volumes.getNextTransientVolume(b.getNumBytes());
-          datanode.getMetrics().incrRamDiskBlocksWrite();
-        } catch (DiskOutOfSpaceException de) {
-          // Ignore the exception since we just fall back to persistent storage.
-        } finally {
-          if (ref == null) {
-            cacheManager.release(b.getNumBytes());
+        // Use ramdisk only if block size is a multiple of OS page size.
+        // This simplifies reservation for partially used replicas
+        // significantly.
+        if (allowLazyPersist &&
+            lazyWriter != null &&
+            b.getNumBytes() % cacheManager.getOsPageSize() == 0 &&
+            reserveLockedMemory(b.getNumBytes())) {
+          try {
+            // First try to place the block on a transient volume.
+            ref = volumes.getNextTransientVolume(b.getNumBytes());
+            datanode.getMetrics().incrRamDiskBlocksWrite();
+          } catch (DiskOutOfSpaceException de) {
+            // Ignore the exception since we just fall back to persistent storage.
+          } finally {
+            if (ref == null) {
+              cacheManager.release(b.getNumBytes());
+            }
           }
         }
-      }
 
-      if (ref == null) {
-        ref = volumes.getNextVolume(storageType, storageId, b.getNumBytes());
-      }
+        if (ref == null) {
+          ref = volumes.getNextVolume(storageType, storageId, b.getNumBytes());
+        }
 
-      FsVolumeImpl v = (FsVolumeImpl) ref.getVolume();
-      // create an rbw file to hold block in the designated volume
+        FsVolumeImpl v = (FsVolumeImpl) ref.getVolume();
+        // create an rbw file to hold block in the designated volume
 
-      if (allowLazyPersist && !v.isTransientStorage()) {
-        datanode.getMetrics().incrRamDiskBlocksWriteFallback();
-      }
+        if (allowLazyPersist && !v.isTransientStorage()) {
+          datanode.getMetrics().incrRamDiskBlocksWriteFallback();
+        }
 
-      ReplicaInPipeline newReplicaInfo;
-      try {
         newReplicaInfo = v.createRbw(b);
         if (newReplicaInfo.getReplicaInfo().getState() != ReplicaState.RBW) {
           throw new IOException("CreateRBW returned a replica of state "
               + newReplicaInfo.getReplicaInfo().getState()
               + " for block " + b.getBlockId());
         }
-      } catch (IOException e) {
-        IOUtils.cleanup(null, ref);
-        throw e;
-      }
 
-      volumeMap.add(b.getBlockPoolId(), newReplicaInfo.getReplicaInfo());
-      return new ReplicaHandler(newReplicaInfo, ref);
+        long tWaitStart = Time.monotonicNow();
+        try (AutoCloseableLock lock = datasetLock.acquire()) {
+          long tHoldStart = Time.monotonicNow();
+          lockedMeasured = true;
+          waitMs = tHoldStart - tWaitStart;
+          try {
+            if (!volumes.getVolumes().contains(v)) {
+              throw new IOException("Volume removed during createRbw: " + v);
+            }
+            if (volumeMap.get(b.getBlockPoolId(), b.getBlockId()) != null) {
+              throw new ReplicaAlreadyExistsException("Block " + b +
+                  " already exists and thus cannot be created.");
+            }
+            volumeMap.add(b.getBlockPoolId(), newReplicaInfo.getReplicaInfo());
+            added = true;
+          } finally {
+            holdMs = Time.monotonicNow() - tHoldStart;
+          }
+        }
+        return new ReplicaHandler(newReplicaInfo, ref);
+      } finally {
+        try {
+          if (!added && ref != null) {
+            rollbackUncommittedCreateRbw(b.getBlockPoolId(), ref,
+                newReplicaInfo);
+          }
+        } finally {
+          DataNodeMetrics metrics = datanode.getMetrics();
+          // Only time the final short datasetLock section; the pre-check
+          // volumeMap.get acquires datasetLock internally in ReplicaMap.
+          if (metrics != null && lockedMeasured) {
+            metrics.addCreateRbwLockWaitMs(waitMs);
+            metrics.addCreateRbwLockHoldMs(holdMs);
+          }
+        }
+      }
+    }
+  }
+
+  private void rollbackUncommittedCreateRbw(String bpid,
+      FsVolumeReference ref, ReplicaInPipeline newReplicaInfo) {
+    long lockWaitMs = 0L;
+    long lockHoldMs = 0L;
+    long tHoldStart = 0L;
+    try {
+      if (newReplicaInfo != null) {
+        ReplicaInfo created = newReplicaInfo.getReplicaInfo();
+        final File blockFile = ((LocalReplica) created).getBlockFile();
+        newReplicaInfo.releaseAllBytesReserved();
+        boolean blockFileGone = true;
+        Exception deleteError = null;
+        long tWaitStart = Time.monotonicNow();
+        try (AutoCloseableLock lock = datasetLock.acquire()) {
+          tHoldStart = Time.monotonicNow();
+          lockWaitMs = tHoldStart - tWaitStart;
+          try {
+            ReplicaInfo existing = volumeMap.get(bpid, created.getBlockId());
+            boolean sameFile = existing instanceof LocalReplica
+                && blockFile.equals(((LocalReplica) existing).getBlockFile());
+            if (!sameFile) {
+              // Hold datasetLock so convertTemporaryToRbw cannot interleave.
+              // Block-only delete: createRbw creates no meta file, and avoids
+              // delBlockFromDisk's toString() stat in its warn log.
+              try {
+                blockFileGone = created.deleteBlockData();
+              } catch (Exception e) {
+                blockFileGone = false;
+                deleteError = e;
+              }
+            }
+            // Undo our one incrNumBlocks() if block file is gone (or path is
+            // owned by another committed entry); bytesOnDisk is 0 here.
+            if (blockFileGone) {
+              ((FsVolumeImpl) created.getVolume())
+                  .onBlockFileDeletion(bpid, created.getBytesOnDisk());
+            }
+          } finally {
+            lockHoldMs = Time.monotonicNow() - tHoldStart;
+          }
+        }
+        if (!blockFileGone) {
+          LOG.error("Failed to delete uncommitted createRbw block file "
+              + blockFile.getPath() + "; file may remain and numBlocks kept",
+              deleteError);
+          DataNodeMetrics metrics = datanode.getMetrics();
+          if (metrics != null) {
+            metrics.incrCreateRbwRollbackCleanupFailureCount();
+          }
+        }
+      }
+    } catch (Exception e) {
+      // Never let rollback failure mask the original createRbw exception.
+      LOG.warn("Exception during uncommitted createRbw rollback for bpid="
+          + bpid, e);
     } finally {
+      IOUtils.cleanupWithLogger(null, ref); // ref is non-null here (checked by caller)
       DataNodeMetrics metrics = datanode.getMetrics();
       if (metrics != null && tHoldStart > 0) {
-        long tEnd = Time.monotonicNow();
-        metrics.addCreateRbwLockWaitMs(tHoldStart - startTimeMs);
-        metrics.addCreateRbwLockHoldMs(tEnd - tHoldStart);
+        metrics.addCreateRbwRollbackLockWaitMs(lockWaitMs);
+        metrics.addCreateRbwRollbackLockHoldMs(lockHoldMs);
       }
     }
   }

@@ -69,7 +69,7 @@ import org.apache.hadoop.ipc.StandbyException;
 import org.apache.hadoop.ipc.protobuf.RpcHeaderProtos.RpcResponseHeaderProto.RpcErrorCodeProto;
 import org.apache.hadoop.metrics2.MetricsRecordBuilder;
 import org.apache.hadoop.metrics2.lib.MetricsRegistry;
-import org.apache.hadoop.metrics2.lib.MutableRate;
+import org.apache.hadoop.metrics2.lib.MutableCounterLong;
 import org.apache.hadoop.test.GenericTestUtils;
 import org.apache.hadoop.test.MetricsAsserts;
 import org.apache.hadoop.test.PathUtils;
@@ -1179,20 +1179,22 @@ public class TestBPOfferService {
 
       final java.util.concurrent.locks.ReentrantReadWriteLock rwLock =
           (java.util.concurrent.locks.ReentrantReadWriteLock) Whitebox.getInternalState(realBpos, "mReadWriteLock");
-      MutableRate checkedRate = Mockito.mock(MutableRate.class);
+      MutableCounterLong checkedCounter =
+          Mockito.mock(MutableCounterLong.class);
       Mockito.doAnswer(new Answer<Object>() {
         @Override public Object answer(InvocationOnMock invocation) {
           assertTrue("Metric add must not run under BPOfferService writeLock",
               !rwLock.isWriteLocked());
           return null;
         }
-      }).when(checkedRate).add(Mockito.anyLong());
-      Whitebox.setInternalState(metrics, "commandOtherCommandNanos", checkedRate);
+      }).when(checkedCounter).incr(Mockito.anyLong());
+      Whitebox.setInternalState(metrics, "commandOtherCommandNanos",
+          checkedCounter);
 
       BlockIdCommand cacheCmd = new BlockIdCommand(
           DatanodeProtocol.DNA_CACHE, FAKE_BPID, new long[] {1L, 2L});
       assertTrue(actor.processCommand(new DatanodeCommand[] {cacheCmd}));
-      Mockito.verify(checkedRate, Mockito.times(1)).add(Mockito.anyLong());
+      Mockito.verify(checkedCounter, Mockito.times(1)).incr(Mockito.anyLong());
     } finally {
       ms.unregisterSource(regName);
     }

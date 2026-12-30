@@ -220,12 +220,20 @@ public class DataNodeMetrics {
   private MutableCounterLong ibrSendAttemptCount;
   @Metric("IBR send failure count")
   private MutableCounterLong ibrSendFailureCount;
+  @Metric("Count of failed createRbw rollback block cleanups")
+  private MutableCounterLong createRbwRollbackCleanupFailureCount;
   @Metric("Cumulative create RBW dataset lock wait time sum in ms")
   private MutableCounterLong createRbwLockWaitMs;
   @Metric("Cumulative create RBW dataset lock hold time sum in ms")
   private MutableCounterLong createRbwLockHoldMs;
   @Metric("Cumulative create RBW lock acquisition count")
   private MutableCounterLong createRbwLockCount;
+  @Metric("Cumulative create RBW rollback dataset lock wait time sum in ms")
+  private MutableCounterLong createRbwRollbackLockWaitMs;
+  @Metric("Cumulative create RBW rollback dataset lock hold time sum in ms")
+  private MutableCounterLong createRbwRollbackLockHoldMs;
+  @Metric("Cumulative create RBW rollback lock acquisition count")
+  private MutableCounterLong createRbwRollbackLockCount;
   @Metric("Cumulative append dataset lock wait time sum in ms")
   private MutableCounterLong appendLockWaitMs;
   @Metric("Cumulative append dataset lock hold time sum in ms")
@@ -704,6 +712,10 @@ public class DataNodeMetrics {
     ibrSendFailureCount.incr();
   }
 
+  public void incrCreateRbwRollbackCleanupFailureCount() {
+    createRbwRollbackCleanupFailureCount.incr();
+  }
+
   public void addCreateRbwLockWaitMs(long latency) {
     createRbwLockWaitMs.incr(latency);
     createRbwLockCount.incr();
@@ -711,6 +723,15 @@ public class DataNodeMetrics {
 
   public void addCreateRbwLockHoldMs(long latency) {
     createRbwLockHoldMs.incr(latency);
+  }
+
+  public void addCreateRbwRollbackLockWaitMs(long latency) {
+    createRbwRollbackLockWaitMs.incr(latency);
+    createRbwRollbackLockCount.incr();
+  }
+
+  public void addCreateRbwRollbackLockHoldMs(long latency) {
+    createRbwRollbackLockHoldMs.incr(latency);
   }
 
   public void addAppendLockWaitMs(long latency) {

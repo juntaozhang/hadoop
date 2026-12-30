@@ -496,13 +496,15 @@ public class TestDataNodeMetrics {
           {"addUpdateReplicaLockHoldMs", "UpdateReplicaLockHoldMs"},
           {"addDirectoryScannerDiskReportMs", "DirectoryScannerDiskReportMs"},
           {"addDirectoryScannerSortMs", "DirectoryScannerSortMs"},
+          {"addCreateRbwRollbackLockWaitMs", "CreateRbwRollbackLockWaitMs"},
+          {"addCreateRbwRollbackLockHoldMs", "CreateRbwRollbackLockHoldMs"},
           {"addCommandInvalidateNanos", "CommandInvalidateNanos"},
           {"addCommandRecoverBlockNanos", "CommandRecoverBlockNanos"},
           {"addCommandOtherCommandNanos", "CommandOtherCommandNanos"},
           {"addCommandRegisterNanos", "CommandRegisterNanos"},
           {"addFinalizeBlockFsyncDirMs", "FinalizeBlockFsyncDirMs"},
           {"addIbrSendAttemptMs", "IbrSendAttemptMs"}};
-      assertEquals(20, lockMsCounters.length);
+      assertEquals(22, lockMsCounters.length);
       for (String[] lc : lockMsCounters) {
         java.lang.reflect.Field lf =
             DataNodeMetrics.class.getDeclaredField(
@@ -523,7 +525,7 @@ public class TestDataNodeMetrics {
       MetricsRecordBuilder rbCounts = MetricsAsserts.getMetrics(ms.getSource(regName));
       String[] countMetrics = {
           "CheckAndUpdateLockCount", "FinalizeBlockLockCount", "CreateRbwLockCount",
-          "AppendLockCount", "UpdateReplicaLockCount",
+          "CreateRbwRollbackLockCount", "AppendLockCount", "UpdateReplicaLockCount",
           "DirectoryScannerLockCount", "CommandInvalidateCount",
           "CommandRecoverBlockCount", "CommandOtherCommandCount",
           "CommandRegisterCount", "FinalizeBlockFsyncDirCount",
